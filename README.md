@@ -16,7 +16,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20(any)-lightgrey">
   <img alt="Python" src="https://img.shields.io/badge/python-3.8%2B-blue">
   <img alt="Requires" src="https://img.shields.io/badge/requires-auditd-orange">
-  <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
+  <img alt="License" src="https://img.shields.io/badge/license-GPL3-green">
 </p>
 
 ---
