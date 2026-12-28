@@ -155,7 +155,7 @@ Net Guard 的做法是借助 **auditd**，它在 `connect()` 系统调用发生�
 │  • 提供前端资源          │    │  • 提取远端 IP                       │
 │  • Token 认证           │    │  • nftables / iptables / firewalld │
 └────────────────────────┘    │  • conntrack -D（切断现有连接）       │
-                              │  • 可选 SIGKILL 违规进程            │ 
+                              │  • 可选 SIGKILL 违规进程             │ 
                               └─────────────────────────────────────┘
 ```
 
