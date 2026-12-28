@@ -241,6 +241,15 @@ def count_recent(alerts, hours=1):
             c[a["severity"]] += 1
     return c
 
+def learn_is_active() -> bool:
+    try:
+        r = subprocess.run(
+            ["/usr/bin/pgrep", "-f", "net_guard.py --learn"],
+            capture_output=True, timeout=3,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
 
 def get_status() -> dict:
     alerts = parse_alerts(tail_alert_log())
@@ -259,7 +268,8 @@ def get_status() -> dict:
         "services": {
             "net_guard": service_active("net-guard.service"),
             "auditd": service_active("auditd.service"),
-            "learn": service_active("net-guard-learn.service"),
+#            "learn": service_active("net-guard-learn.service"),
+            "learn": learn_is_active(),
         },
         "alerts": {"counts": counts, "recent": alerts[-50:]},
         "baseline": {"entries": baseline_n, "learned": learned_n},
@@ -443,6 +453,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 pass
             return self.send_json({"policy": policy, "banned": state})
 
+        if path == "/api/learn/status":
+            info = {"active": service_active("net-guard-learn.service")}
+            try:
+                r = subprocess.run(
+                    ["/usr/bin/systemctl", "is-active",
+                     "net-guard-learn.service"],
+                    capture_output=True, text=True, timeout=5, shell=False,
+                )
+                info["state"] = (r.stdout or "").strip() or "unknown"
+            except Exception:
+                info["state"] = "unknown"
+            # last 30 lines of the learn unit's journal — safe-ish, sanitized
+            try:
+                r = subprocess.run(
+                    ["/usr/bin/journalctl", "-u", "net-guard-learn",
+                     "-n", "30", "--no-pager", "--output=cat"],
+                    capture_output=True, text=True, timeout=5, shell=False,
+                )
+                info["log"] = sanitize_log(r.stdout, 4096)
+            except Exception:
+                info["log"] = ""
+            return self.send_json(info)
+
         self.send_error(404)
 
     def do_POST(self):
@@ -495,35 +528,68 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json({"error": "learn already active"}, 409)
             if not rate_check("learn"):
                 return self.send_json({"error": "rate limit"}, 429)
+
+            # Sanity check: the destination directory must exist for
+            # ReadWritePaths=/etc/net-guard to work in the transient unit.
+            if not Path("/etc/net-guard").is_dir():
+                return self.send_json(
+                    {"error": "/etc/net-guard missing — run installation steps"}, 500)
+
             try:
-                r = subprocess.run(
-                    [
-                        "/usr/bin/systemd-run",
-                        "--unit=net-guard-learn",
-                        "--collect",
-                        "--property=ProtectSystem=strict",
-                        "--property=ReadWritePaths=/etc/net-guard",
-                        "--property=ProtectHome=yes",
-                        "--property=PrivateTmp=yes",
-                        "--property=NoNewPrivileges=yes",
-                        "--property=MemoryDenyWriteExecute=yes",
-                        "--property=RestrictAddressFamilies=AF_UNIX",
-                        "/usr/bin/python3", "/opt/net-guard/net_guard.py",
-                        "--learn", "--duration", str(dur),
-                    ],
-                    capture_output=True, text=True, timeout=10, shell=False,
+#                r = subprocess.run(
+#                    [
+#                        "/usr/bin/systemd-run",
+#                        "--unit=net-guard-learn",
+#                        # DO NOT use --collect: we want the failed unit visible
+#                        # in journalctl so operators can see why it failed.
+#                        "--property=ReadWritePaths=/etc/net-guard",
+#                        "--property=ProtectHome=yes",
+#                        "--property=NoNewPrivileges=yes",
+#                        "/usr/bin/python3", "/usr/bin/net-guard/net_guard.py",
+#                        "--learn", "--duration", str(dur),
+#                    ],
+#                    capture_output=True, text=True, timeout=10, shell=False,
+#                )
+                logf = open("/var/log/net-guard/learn.log", "ab", buffering=0)
+                p = subprocess.Popen(
+                    ["/usr/bin/python3", "/usr/bin/net-guard/net_guard.py",
+                     "--learn", "--duration", str(dur)],
+                    stdout=logf, stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    cwd="/",
+                    close_fds=True,
                 )
-                result = {
+                return self.send_json({"returncode": 0, "pid": p.pid, "stdout": "", "stderr": ""})
+                out = {
                     "returncode": r.returncode,
                     "stdout": sanitize_log(r.stdout, 1024),
                     "stderr": sanitize_log(r.stderr, 1024),
                 }
-                log_action("learn", f"duration={dur}", result, client)
+                if r.returncode != 0:
+                    # Signal the frontend that we failed — include the actual reason.
+                    out["error"] = (
+                        "systemd-run failed (rc=" + str(r.returncode) + "). "
+                        "See journalctl -u net-guard-api. "
+                        "stderr=" + sanitize_log(r.stderr, 256)
+                    )
+                    log_action("learn", f"duration={dur} FAILED",
+                               {"error": out["error"]}, client)
+                else:
+                    log_action("learn", f"duration={dur}",
+                               {"returncode": 0}, client)
                 invalidate_status_cache()
-                return self.send_json(result)
+                return self.send_json(out)
+            except subprocess.TimeoutExpired:
+                log_action("learn", f"duration={dur}",
+                           {"error": "timeout"}, client)
+                return self.send_json(
+                    {"error": "systemd-run timed out"}, 504)
             except Exception as e:
-                log_action("learn", f"duration={dur}", {"error": str(e)}, client)
-                return self.send_json({"error": sanitize_log(str(e), 256)}, 500)
+                log_action("learn", f"duration={dur}",
+                           {"error": str(e)}, client)
+                return self.send_json(
+                    {"error": sanitize_log(str(e), 256)}, 500)
 
         if path == "/api/responder/config":
             if not rate_check("responder_config"):

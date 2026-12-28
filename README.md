@@ -197,7 +197,7 @@ which auditctl ausearch         # both should exist
 which nft
 which iptables ipset
 which firewall-cmd
-which conntrack 
+which conntrack
 ```
 
 ---

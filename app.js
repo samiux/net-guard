@@ -570,6 +570,17 @@ async function clearAllAlerts() {
   }
 }
 
+async function showLearnDiagnostics() {
+  try {
+    const data = await api("GET", "/api/learn/status");
+    if (data.active) return;   // nothing to show
+    // Only show when a recent attempt failed and the unit has logs
+    if (!data.log) return;
+    const lines = data.log.split("\n").filter(Boolean).slice(-15);
+    console.warn("learn unit last logs:\n" + lines.join("\n"));
+  } catch (_) {}
+}
+
 /* ================== main UI ================== */
 function renderApp() {
   stopAllTimers();
@@ -616,6 +627,7 @@ function renderApp() {
   app.appendChild(el("div", { id: "responder", class: "panel" }));
   app.appendChild(el("div", { id: "alerts", class: "panel" }));
   app.appendChild(el("div", { class: "panel advice" }, renderAdvice()));
+  setTimeout(showLearnDiagnostics, 500);
 
   startCountdown();
   refresh().finally(() => scheduleRefresh());
@@ -774,8 +786,16 @@ async function startLearn() {
   const duration = parseInt(sel.value, 10);
   try {
     const r = await api("POST", "/api/action/learn", { duration });
-    if (r.error) showToast("Learn failed: " + r.error, "error");
-    else showToast((state.lang === "zh"
+
+    if (r.error || r.returncode !== 0) {
+      const reason = r.error || r.stderr || ("rc=" + r.returncode);
+      showToast(t("responder.saveFailed") + reason, "error");
+      // Surface the reason in the console for triage
+      console.error("learn start failed:", r);
+      return;
+    }
+
+    showToast((state.lang === "zh"
       ? "学习模式已启动，持续 " + Math.round(duration / 60) + " 分钟"
       : "Learn started for " + Math.round(duration / 60) + " min"), "info");
     refresh().finally(() => scheduleRefresh());

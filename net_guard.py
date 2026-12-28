@@ -23,7 +23,8 @@ SHELL_COMMS = {
     "bash", "sh", "dash", "zsh", "ksh", "csh", "tcsh", "fish",
     "nc", "ncat", "netcat", "socat", "python", "python3", "perl", "ruby",
 }
-WEB_LEGIT_OUTBOUND_PORTS = {80, 443, 8080, 8443, 8000, 3000, 5000, 9000}
+# WEB_LEGIT_OUTBOUND_PORTS = {80, 443, 8080, 8443, 8000, 3000, 5000, 9000}
+WEB_LEGIT_OUTBOUND_PORTS = {80, 443}
 SUSPICIOUS_DEST_PORTS = {4444, 4445, 5555, 6666, 7777, 8888, 31337, 1337, 9001}
 
 BASE_DIR = Path("/etc/net-guard")

@@ -15,6 +15,10 @@ sudo chown root:netguard /var/log/net-guard/api_actions.log
 sudo chmod 640 /var/log/net-guard/alerts.log
 sudo chmod 640 /var/log/net-guard/api_actions.log
 
+sudo touch /var/log/net-guard/learn.log
+sudo chown root:netguard /var/log/net-guard/learn.log
+sudo chmod 640 /var/log/net-guard/learn.log
+
 # 2. Put files in place (copy from above)
 sudo cp net_guard_api.py /usr/bin/net-guard/api/net_guard_api.py
 sudo cp index.html /usr/bin/net-guard/api/index.html
@@ -52,7 +56,8 @@ echo "{}" | sudo tee -a /var/lib/net-guard/responder_state.json
 sudo chown root:root /var/lib/net-guard/responder_state.json
 
 sudo python3 /usr/bin/net-guard/net_guard.py --setup-audit
-sudo -u netguard python3 /usr/bin/net-guard/net_guard.py --learn --duration 1800
+#sudo -u netguard python3 /usr/bin/net-guard/net_guard.py --learn --duration 1800
+sudo -u netguard python3 /usr/bin/net-guard/net_guard.py --learn --duration 60
 
 # 5. Start services
 sudo systemctl daemon-reload
