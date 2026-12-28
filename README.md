@@ -1157,7 +1157,7 @@ sudo ipset destroy netguard_block 2>/dev/null || true
 
 Honest list of things Net Guard cannot do:
 
-- **Cannot stop the first connection** — the attack happens, then we detect it, then we block. The initial RCE or reverse shell connection succeeds. What we stop is the *second* connection and beyond, plus we cut the *ongoing* session.
+- ~~**Cannot stop the first connection** — the attack happens, then we detect it, then we block. The initial RCE or reverse shell connection succeeds. What we stop is the *second* connection and beyond, plus we cut the *ongoing* session.~~
 - **Cannot see inside TLS** — encrypted C2 on 443 looks like normal HTTPS to a web process.
 - **Cannot detect memory-only malware** — if no syscalls are made, there's nothing for auditd to see.
 - **Cannot block private IPs** — by design, to avoid breaking internal services.
