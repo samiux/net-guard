@@ -9,6 +9,7 @@ Type=simple
 User=netguard
 Group=netguard
 ExecStartPre=-/usr/bin/python3 /usr/bin/net-guard/net_guard.py --self-check
+ExecStartPre=-/usr/bin/python3 /usr/bin/net-guard/net_guard.py --setup-audit
 ExecStart=/usr/bin/python3 /usr/bin/net-guard/net_guard.py --monitor \
     --baseline /etc/net-guard/baseline.json \
     --log /var/log/net-guard/alerts.log
