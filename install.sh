@@ -1,5 +1,6 @@
 # 1. Directories + user
 which auditd || sudo apt install auditd -y
+which conntrack || sudo apt install conntrack -y
 
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin netguard 2>/dev/null || true
 sudo mkdir -p /usr/bin/net-guard/api /etc/net-guard /var/log/net-guard
