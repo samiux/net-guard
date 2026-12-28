@@ -172,7 +172,7 @@ Net Guard 的做法是借助 **auditd**，它在 `connect()` 系统调用发生�
 | 内核 | 4.18+ | 5.4+（nftables 支持更好） |
 | Python | 3.8 | 3.10+ |
 | auditd | 已安装并运行 | `auditd` + `auditd-tools` |
-| `conntrack` | 可选（用于立即切断） | `conntrack-tools` |
+| `conntrack` | 可选（用于立即切断） | `conntrack-tools` 或 `libnetfilter-conntrack3` |
 | 防火墙 | 首选 nftables | nftables 0.9+、iptables+ipset 或 firewalld |
 | systemd | 服务管理必需 | 任何较新版本 |
 
