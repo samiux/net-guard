@@ -1,0 +1,28 @@
+[Unit]
+Description=Net Guard Responder — auto-ban on CRITICAL alerts
+After=net-guard.service
+Requires=net-guard.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/bin/python3 /usr/bin/net-guard/net_guard_responder.py --interval 2
+
+Restart=on-failure
+RestartSec=5s
+
+# 沙箱：只读根文件系统，只允许写两个目录
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/log/net-guard /var/lib/net-guard
+ReadOnlyPaths=/etc/net-guard /usr/bin/net-guard
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

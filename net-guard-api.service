@@ -1,0 +1,37 @@
+[Unit]
+Description=Net Guard Web API & Dashboard
+After=network.target auditd.service
+Requires=auditd.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/bin/python3 /usr/bin/net-guard/api/net_guard_api.py --bind 127.0.0.1 --port 8443
+ExecStartPost=/usr/bin/mkdir -p /run/net-guard/
+Restart=on-failure
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=net-guard-api
+
+# Token file lives under /run/net-guard (created by systemd, cleaned on stop)
+RuntimeDirectory=net-guard
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+
+# Sandbox
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/log/net-guard /etc/net-guard
+ReadOnlyPaths=/usr/bin/net-guard
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

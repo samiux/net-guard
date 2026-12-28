@@ -1,0 +1,40 @@
+[Unit]
+Description=Net Guard — auditd-based abnormal connection monitor
+After=auditd.service
+Requires=auditd.service
+StartLimitIntervalSec=300
+
+[Service]
+Type=simple
+User=netguard
+Group=netguard
+ExecStartPre=-/usr/bin/python3 /usr/bin/net-guard/net_guard.py --self-check
+ExecStart=/usr/bin/python3 /usr/bin/net-guard/net_guard.py --monitor \
+    --baseline /etc/net-guard/baseline.json \
+    --log /var/log/net-guard/alerts.log
+Restart=on-failure
+RestartSec=10s
+StartLimitBurst=5
+
+# Sandbox
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/log/net-guard
+ReadOnlyPaths=/etc/net-guard /usr/bin/net-guard
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=net-guard
+
+[Install]
+WantedBy=multi-user.target
