@@ -179,7 +179,7 @@ optionally blocks the source IP.
 | Kernel | 4.18+ | 5.4+ (better nftables support) |
 | Python | 3.8 | 3.10+ |
 | auditd | Installed and running | `auditd` + `auditd-tools` |
-| `conntrack` | Optional (for instant kill) | `conntrack-tools` |
+| `conntrack` | Optional (for instant kill) | `conntrack-tools` or `libnetfilter-conntrack3` |
 | Firewall | nftables preferred | nftables 0.9+, iptables+ipset, or firewalld |
 | systemd | Required for service management | any recent version |
 
@@ -197,7 +197,7 @@ which auditctl ausearch         # both should exist
 which nft
 which iptables ipset
 which firewall-cmd
-which conntrack
+which conntrack 
 ```
 
 ---
