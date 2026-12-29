@@ -89,6 +89,10 @@ dies in 100 milliseconds.
 
 ---
 
+![Net Guard Monitor Dashboard](/images/Net_Guard_Monitor_Dashboard.png "Net Guard Monitor Dashboard")        
+
+---
+
 ## Features
 
 ### Detection
