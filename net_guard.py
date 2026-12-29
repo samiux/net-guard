@@ -191,29 +191,42 @@ def learn_mode(duration: int):
     learned: Dict[str, Dict] = {}
     offset = 0
     end = time.time() + duration
+
+    # 启动前先确认 audit log 存在，避免循环内异常导致提前退出
+    if not AUDIT_LOG.exists():
+        print(f"[!] 审计日志不存在: {AUDIT_LOG}", file=sys.stderr, flush=True)
+        return
+
     print(f"[*] 学习模式启动，持续 {duration} 秒。仅记录普通外连，过滤 shell/高危端口。", flush=True)
     while time.time() < end:
-        lines, offset = tail_audit(offset)
-        events = group_events(lines)
-        for ev in events.values():
-            conn = extract_connect(ev)
-            if not conn:
-                continue
-            comm = conn["comm"].lower()
-            port = conn["remote_port"]
-            if comm in SHELL_COMMS or port in SUSPICIOUS_DEST_PORTS:
-                continue
-            if conn["remote_ip"] in ("127.0.0.1", "::1") or conn["remote_ip"].startswith("127."):
-                continue
-            key = f'{conn["exe"]}|{conn["comm"]}|{port}'
-            if key not in learned:
-                learned[key] = {
-                    "exe": conn["exe"], "comm": conn["comm"],
-                    "remote_port": port, "count": 0,
-                    "first_seen": datetime.now().isoformat(),
-                }
-            learned[key]["count"] += 1
-        time.sleep(2)
+        try:
+            lines, offset = tail_audit(offset)
+            events = group_events(lines)
+            for ev in events.values():
+                conn = extract_connect(ev)
+                if not conn:
+                    continue
+                comm = conn["comm"].lower()
+                port = conn["remote_port"]
+                if comm in SHELL_COMMS or port in SUSPICIOUS_DEST_PORTS:
+                    continue
+                if conn["remote_ip"] in ("127.0.0.1", "::1") or conn["remote_ip"].startswith("127."):
+                    continue
+                key = f'{conn["exe"]}|{conn["comm"]}|{port}'
+                if key not in learned:
+                    learned[key] = {
+                        "exe": conn["exe"], "comm": conn["comm"],
+                        "remote_port": port, "count": 0,
+                        "first_seen": datetime.now().isoformat(),
+                    }
+                learned[key]["count"] += 1
+        except Exception as e:
+            print(f"[!] learn loop error: {e}", file=sys.stderr, flush=True)
+        remaining = end - time.time()
+        if remaining <= 0:
+            break
+        time.sleep(min(2, max(0.1, remaining)))
+    print("[*] 学习模式时间到，退出。", flush=True)
     baseline_file = BASE_DIR / "learned_baseline.json"
     BASE_DIR.mkdir(parents=True, exist_ok=True)
     existing = json.loads(baseline_file.read_text()) if baseline_file.exists() else {}
