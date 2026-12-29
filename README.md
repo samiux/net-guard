@@ -521,7 +521,7 @@ Three cards show counts in the last hour (filtered by severity checkboxes):
 
 | Row | Controls |
 |---|---|
-| `net-guard` | Start / Stop / Restart the monitor |
+| `net-guard` `net-guard-api` `net-guard-responder` | Start / Stop / Restart the monitor |
 | `auditd` | Start / Stop / Restart auditd |
 | `learn mode` | Select duration, start, or stop a learning session |
 
