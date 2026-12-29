@@ -83,6 +83,10 @@ Net Guard 的做法是借助 **auditd**，它在 `connect()` 系统调用发生�
 
 ---
 
+![Net Guard Monitor Dashboard](/images/Net_Guard_Monitor_Dashboard.png "Net Guard Monitor Dashboard")        
+
+---
+
 ## 功能特性
 
 ### 检测能力
