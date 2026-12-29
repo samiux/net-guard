@@ -99,6 +99,7 @@ const I18N = {
       reason: "原因",
       unsavedHint: "（有未保存的修改）",
       whitelistPlaceholder: "每行一个 IP 或 CIDR，例如：\n203.0.113.10\n10.0.0.0/8",
+      killPid: "严重告警时直接终止违规进程 (SIGKILL)",
     },
     advice: {
       title: "📋 建议与提示",
@@ -228,6 +229,7 @@ const I18N = {
       reason: "reason",
       unsavedHint: "(unsaved changes)",
       whitelistPlaceholder: "One IP or CIDR per line, e.g.:\n203.0.113.10\n10.0.0.0/8",
+      killPid: "Kill offending process on CRITICAL (SIGKILL)",
     },
     advice: {
       title: "📋 Advice & Suggestions",
@@ -940,6 +942,23 @@ function buildResponderPanel(p, pol, banned) {
       await saveResponder({ enabled: ev.target.checked });
     },
   });
+  // === Kill offending process on CRITICAL (optional) ===
+  const killCb = el("input", {
+    type: "checkbox",
+    id: "responder-kill-pid",
+    checked: Boolean(pol.kill_pid_on_critical),
+    onChange: async (ev) => {
+      await saveResponder({ kill_pid_on_critical: ev.target.checked });
+    },
+  });
+  p.appendChild(
+    el("div", { class: "service-row" },
+      el("label", { class: "filter-cb" },
+        killCb, " " + (state.lang === "zh"
+          ? "严重告警时直接终止违规进程 (SIGKILL)"
+          : "Kill offending process on CRITICAL (SIGKILL)")),
+    )
+  );
   const statusSpan = el("span", {
     id: "responder-status",
     class: "service-status " + (pol.enabled ? "ok" : "bad"),
@@ -1112,6 +1131,11 @@ function renderResponderPanel(forceRebuild = false) {
   if (wl && document.activeElement !== wl && !responderUi.whitelistDirty) {
     const serverVal = (pol.whitelist || []).join("\n");
     if (wl.value !== serverVal) wl.value = serverVal;
+  }
+
+  const killCb = p.querySelector("#responder-kill-pid");
+  if (killCb && document.activeElement !== killCb) {
+    killCb.checked = Boolean(pol.kill_pid_on_critical);
   }
 
   // Banned list — always re-render subtree

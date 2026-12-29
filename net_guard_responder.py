@@ -8,6 +8,7 @@ net_guard_responder.py — 基于 alerts.log 的主动封禁器（fail2ban 风�
 import argparse
 import ipaddress
 import json
+import os
 import re
 import subprocess
 import sys
@@ -506,9 +507,9 @@ def main():
                         os.kill(pid, signal.SIGKILL)
                         log(f"已 SIGKILL 违规进程 pid={pid} (ip={ip})")
                     except ProcessLookupError:
-                        log(f"进程 pid={pid} 已不存在")
+                        log(f"进程 pid={pid} 已不存在 (ip={ip}) ")
                     except PermissionError:
-                        log(f"无权限终止 pid={pid}")
+                        log(f"无权限终止 pid={pid} (ip={ip}) ")
                     except Exception as e:
                         log(f"终止 pid={pid} 失败: {e}")
         if args.once:

@@ -585,6 +585,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "enabled", "backend", "ban_seconds", "whitelist",
                 "nft_table", "nft_set", "ipset_name",
                 "firewalld_zone", "only_shell_outbound",
+                "min_detections", "detection_window_seconds",
                 "kill_pid_on_critical",
             }
             update = {k: v for k, v in data.items() if k in allowed_keys}
@@ -599,6 +600,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     update["ban_seconds"] = max(0, min(86400 * 30, int(update["ban_seconds"])))
                 except (TypeError, ValueError):
                     return self.send_json({"error": "ban_seconds must be integer"}, 400)
+
+            if "kill_pid_on_critical" in update:
+                update["kill_pid_on_critical"] = bool(update["kill_pid_on_critical"])
 
             if "whitelist" in update:
                 wl = update["whitelist"]
