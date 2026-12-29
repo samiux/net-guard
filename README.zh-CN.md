@@ -509,7 +509,7 @@ sudo cat /run/net-guard/api_token
 
 | 行 | 控件 |
 |---|---|
-| `net-guard` | 启动 / 停止 / 重启监测服务 |
+| `net-guard` `net-guard-api` `net-guard-responder` | 启动 / 停止 / 重启监测服务 |
 | `auditd` | 启动 / 停止 / 重启 auditd |
 | `learn mode` | 选择时长、开始或停止学习 |
 
