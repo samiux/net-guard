@@ -231,7 +231,8 @@ def kill_existing_connections(ip: str) -> None:
     或发 RST，已建立的连接会被立即切断。
     """
     for direction, flag in (("目的", "-d"), ("源", "-s")):
-        r = run(["conntrack", "-D", flag, ip], timeout=5)
+#        r = run(["conntrack", "-D", flag, ip], timeout=5)
+        r = run(["conntrack", "-D", flag, ip, "-t 5"])
         if r and r.returncode == 0:
             # conntrack -D 成功时输出若干行
             lines = (r.stdout or "").strip().splitlines()

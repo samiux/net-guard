@@ -933,7 +933,7 @@ function buildResponderPanel(p, pol, banned) {
   p.dataset.built = "1";
   p.appendChild(el("h2", { text: t("responder.title") }));
 
-  // === Total enable ===
+  // === 总开关 ===
   const enableCb = el("input", {
     type: "checkbox",
     id: "responder-enabled",
@@ -942,23 +942,6 @@ function buildResponderPanel(p, pol, banned) {
       await saveResponder({ enabled: ev.target.checked });
     },
   });
-  // === Kill offending process on CRITICAL (optional) ===
-  const killCb = el("input", {
-    type: "checkbox",
-    id: "responder-kill-pid",
-    checked: Boolean(pol.kill_pid_on_critical),
-    onChange: async (ev) => {
-      await saveResponder({ kill_pid_on_critical: ev.target.checked });
-    },
-  });
-  p.appendChild(
-    el("div", { class: "service-row" },
-      el("label", { class: "filter-cb" },
-        killCb, " " + (state.lang === "zh"
-          ? "严重告警时直接终止违规进程 (SIGKILL)"
-          : "Kill offending process on CRITICAL (SIGKILL)")),
-    )
-  );
   const statusSpan = el("span", {
     id: "responder-status",
     class: "service-status " + (pol.enabled ? "ok" : "bad"),
@@ -971,17 +954,18 @@ function buildResponderPanel(p, pol, banned) {
     )
   );
 
-  // === Backend + ban_seconds ===
+  // === 后端 + 封禁时长 ===
   const backendSel = el("select", {
     id: "responder-backend",
     onChange: async (ev) => saveResponder({ backend: ev.target.value }),
   });
-  [["nftables", "nftables（推荐）"], ["iptables", "iptables + ipset"], ["firewalld", "firewalld"]]
-    .forEach(([v, label]) => {
-      const o = el("option", { value: v, text: label });
-      if ((pol.backend || "nftables") === v) o.selected = true;
-      backendSel.appendChild(o);
-    });
+  [["nftables", "nftables（推荐）"],
+   ["iptables", "iptables + ipset"],
+   ["firewalld", "firewalld"]].forEach(([v, label]) => {
+    const o = el("option", { value: v, text: label });
+    if ((pol.backend || "nftables") === v) o.selected = true;
+    backendSel.appendChild(o);
+  });
 
   const banInput = el("input", {
     type: "number",
@@ -1005,7 +989,27 @@ function buildResponderPanel(p, pol, banned) {
     )
   );
 
-  // === Whitelist textarea (draft-protected) ===
+  // === 关键：SIGKILL 违规进程开关 ===
+  const killCb = el("input", {
+    type: "checkbox",
+    id: "responder-kill-pid",
+    checked: Boolean(pol.kill_pid_on_critical),
+    onChange: async (ev) => {
+      await saveResponder({ kill_pid_on_critical: ev.target.checked });
+    },
+  });
+  p.appendChild(
+    el("div", { class: "service-row" },
+      el("label", { class: "filter-cb" },
+        killCb,
+        " " + (state.lang === "zh"
+          ? "严重告警时直接终止违规进程 (SIGKILL)"
+          : "Kill offending process on CRITICAL (SIGKILL)")
+      )
+    )
+  );
+
+  // === 白名单 textarea ===
   const wlTa = el("textarea", {
     id: "responder-whitelist",
     class: "whitelist-input",
@@ -1039,7 +1043,7 @@ function buildResponderPanel(p, pol, banned) {
     )
   );
 
-  // === Banned list wrap (rebuilt every refresh) ===
+  // === 封禁列表 ===
   p.appendChild(el("h3", { id: "responder-banned-title", text: t("responder.bannedTitle") }));
   const bannedWrap = el("div", { id: "responder-banned-wrap" });
   p.appendChild(bannedWrap);
@@ -1091,6 +1095,7 @@ function populateBannedList(wrap, banned) {
  * Update the responder panel — build once, then only refresh dynamic parts.
  * Protects the whitelist textarea and ban_seconds input from user-typing loss.
  */
+
 function renderResponderPanel(forceRebuild = false) {
   const p = document.getElementById("responder");
   if (!p) return;
@@ -1103,7 +1108,7 @@ function renderResponderPanel(forceRebuild = false) {
     return;
   }
 
-  // ---- in-place update of safe parts ----
+  // ---- 就地更新 ----
 
   const cb = p.querySelector("#responder-enabled");
   if (cb && document.activeElement !== cb) {
@@ -1126,19 +1131,18 @@ function renderResponderPanel(forceRebuild = false) {
     ban.value = String(pol.ban_seconds ?? 3600);
   }
 
-  // Whitelist: only auto-update when user is NOT editing and has NOT changed it
+  // ★ 更新 killCb 复选框状态
+  const killCb = p.querySelector("#responder-kill-pid");
+  if (killCb && document.activeElement !== killCb) {
+    killCb.checked = Boolean(pol.kill_pid_on_critical);
+  }
+
   const wl = p.querySelector("#responder-whitelist");
   if (wl && document.activeElement !== wl && !responderUi.whitelistDirty) {
     const serverVal = (pol.whitelist || []).join("\n");
     if (wl.value !== serverVal) wl.value = serverVal;
   }
 
-  const killCb = p.querySelector("#responder-kill-pid");
-  if (killCb && document.activeElement !== killCb) {
-    killCb.checked = Boolean(pol.kill_pid_on_critical);
-  }
-
-  // Banned list — always re-render subtree
   const wrap = p.querySelector("#responder-banned-wrap");
   if (wrap) populateBannedList(wrap, banned);
 

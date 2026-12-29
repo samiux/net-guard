@@ -581,15 +581,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/responder/config":
             if not rate_check("responder_config"):
                 return self.send_json({"error": "rate limit"}, 429)
+
             allowed_keys = {
-                "enabled", "backend", "ban_seconds", "whitelist",
-                "nft_table", "nft_set", "ipset_name",
-                "firewalld_zone", "only_shell_outbound",
-                "min_detections", "detection_window_seconds",
+                "enabled",
+                "backend",
+                "ban_seconds",
+                "whitelist",
+                "nft_table",
+                "nft_set",
+                "ipset_name",
+                "firewalld_zone",
+                "only_shell_outbound",
+                "min_detections",
+                "detection_window_seconds",
                 "kill_pid_on_critical",
             }
+
             update = {k: v for k, v in data.items() if k in allowed_keys}
 
+            # 逐个字段校验
             if "backend" in update and update["backend"] not in (
                 "nftables", "iptables", "firewalld"
             ):
@@ -597,12 +607,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
             if "ban_seconds" in update:
                 try:
-                    update["ban_seconds"] = max(0, min(86400 * 30, int(update["ban_seconds"])))
+                    update["ban_seconds"] = max(0, min(86400 * 30,
+                                                       int(update["ban_seconds"])))
                 except (TypeError, ValueError):
-                    return self.send_json({"error": "ban_seconds must be integer"}, 400)
+                    return self.send_json(
+                        {"error": "ban_seconds must be integer"}, 400)
 
             if "kill_pid_on_critical" in update:
                 update["kill_pid_on_critical"] = bool(update["kill_pid_on_critical"])
+
+            if "only_shell_outbound" in update:
+                update["only_shell_outbound"] = bool(update["only_shell_outbound"])
+
+            if "min_detections" in update:
+                try:
+                    update["min_detections"] = max(1, min(100,
+                                                           int(update["min_detections"])))
+                except (TypeError, ValueError):
+                    return self.send_json(
+                        {"error": "min_detections must be integer"}, 400)
+
+            if "detection_window_seconds" in update:
+                try:
+                    update["detection_window_seconds"] = max(
+                        10, min(86400, int(update["detection_window_seconds"])))
+                except (TypeError, ValueError):
+                    return self.send_json(
+                        {"error": "detection_window_seconds must be integer"}, 400)
 
             if "whitelist" in update:
                 wl = update["whitelist"]
@@ -622,17 +653,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             {"error": f"invalid ip/cidr: {entry}"}, 400)
                     cleaned.append(entry)
                 update["whitelist"] = cleaned
+
+            # 读取现有策略，合并更新
             try:
-                current = json.loads(RESPONDER_POLICY.read_text()) if RESPONDER_POLICY.exists() else {}
+                current = (json.loads(RESPONDER_POLICY.read_text())
+                           if RESPONDER_POLICY.exists() else {})
             except Exception:
                 current = {}
             current.update(update)
+
             try:
                 RESPONDER_POLICY.parent.mkdir(parents=True, exist_ok=True)
-                RESPONDER_POLICY.write_text(json.dumps(current, indent=2, ensure_ascii=False))
+                RESPONDER_POLICY.write_text(
+                    json.dumps(current, indent=2, ensure_ascii=False)
+                )
             except OSError as e:
-                return self.send_json({"error": sanitize_log(str(e), 256)}, 500)
-            log_action("responder_config", str(update.get("backend", "")), {"returncode": 0}, client)
+                return self.send_json(
+                    {"error": sanitize_log(str(e), 256)}, 500)
+
+            log_action("responder_config",
+                       str(update.get("backend", "")),
+                       {"returncode": 0}, client)
             return self.send_json({"ok": True, "policy": current})
 
         if path == "/api/alerts/clear":
