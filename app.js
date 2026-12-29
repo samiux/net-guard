@@ -729,6 +729,8 @@ function updateUI() {
   clear(sv);
   sv.appendChild(el("h2", { text: t("services") }));
   sv.appendChild(serviceRow("net-guard", st.services.net_guard, "net-guard.service"));
+  sv.appendChild(serviceRow("net-guard-api", st.services.net_guard_api, "net-guard-api.service"));
+  sv.appendChild(serviceRow("net-guard-responder", st.services.net_guard_responder, "net-guard-responder.service"));
   sv.appendChild(serviceRow("auditd", st.services.auditd, "auditd.service"));
   sv.appendChild(learnRow(st.services.learn));
   sv.appendChild(

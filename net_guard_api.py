@@ -267,7 +267,10 @@ def get_status() -> dict:
     return {
         "services": {
             "net_guard": service_active("net-guard.service"),
+            "net_guard_api": service_active("net-guard-api.service"),
+            "net_guard_responder": service_active("net-guard-responder.service"),
             "auditd": service_active("auditd.service"),
+#            "learn": service_active("net-guard-learn.service"),
             "learn": learn_is_active(),
         },
         "alerts": {"counts": counts, "recent": alerts[-50:]},
@@ -535,6 +538,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     {"error": "/etc/net-guard missing — run installation steps"}, 500)
 
             try:
+#                r = subprocess.run(
+#                    [
+#                        "/usr/bin/systemd-run",
+#                        "--unit=net-guard-learn",
+#                        # DO NOT use --collect: we want the failed unit visible
+#                        # in journalctl so operators can see why it failed.
+#                        "--property=ReadWritePaths=/etc/net-guard",
+#                        "--property=ProtectHome=yes",
+#                        "--property=NoNewPrivileges=yes",
+#                        "/usr/bin/python3", "/usr/bin/net-guard/net_guard.py",
+#                        "--learn", "--duration", str(dur),
+#                    ],
+#                    capture_output=True, text=True, timeout=10, shell=False,
+#                )
                 logf = open("/var/log/net-guard/learn.log", "ab", buffering=0)
                 p = subprocess.Popen(
                     ["/usr/bin/python3", "/usr/bin/net-guard/net_guard.py",
