@@ -9,6 +9,7 @@ import argparse
 import ipaddress
 import json
 import os
+import signal
 import re
 import subprocess
 import sys
@@ -476,7 +477,7 @@ def main():
     policy = load_policy()
     offset = ALERT_LOG.stat().st_size if ALERT_LOG.exists() else 0
     log(f"Responder 启动: enabled={policy['enabled']} backend={policy['backend']} "
-        f"ban={policy['ban_seconds']}s")
+        f"kill={policy['kill_pid_on_critical']} ban={policy['ban_seconds']}s")
 
     iterations = 0
     while True:
@@ -503,7 +504,6 @@ def main():
                 # 可选：杀死违规进程
                 if policy.get("kill_pid_on_critical", False) and pid > 0:
                     try:
-                        import signal
                         os.kill(pid, signal.SIGKILL)
                         log(f"已 SIGKILL 违规进程 pid={pid} (ip={ip})")
                     except ProcessLookupError:
