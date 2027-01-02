@@ -2,6 +2,11 @@
 
 echo "Restarting net-guard services ...."
 sudo systemctl daemon-reload
+
+sudo systemctl stop net-guard.service
+sudo systemctl stop net-guard-api.service
+sudo systemctl stop net-guard-responder.service
+
 sudo systemctl restart net-guard.service
 sudo systemctl restart net-guard-api.service
 sudo systemctl restart net-guard-responder.service
