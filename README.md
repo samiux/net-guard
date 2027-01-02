@@ -150,6 +150,8 @@ The dashboard is a **single static page** served by `net_guard_api.py`:
 The UI protects in-progress edits: if you are typing in the whitelist or the ban-seconds field, background refreshes will not overwrite your input until you blur or save.
 
 ---
+![Net Guard Monitor Dashboard](/images/Net_Guard_Monitor_Dashboard.png "Net Guard Monitor Dashboard")        
+---
 
 ## Auto-blocking (responder)
 

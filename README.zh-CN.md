@@ -150,6 +150,8 @@ Net Guard 的目的就是**低门槛**地暴露这些信号 —— 没有 Agent�
 仪表盘保护正在进行的编辑：当你在白名单或封禁时长输入框中输入时，后台刷新不会覆盖你的输入，直到失焦或保存。
 
 ---
+![Net Guard 仪表盘](/images/Net_Guard_Monitor_Dashboard.png "Net Guard 仪表盘")        
+---
 
 ## 自动封禁（responder）
 
