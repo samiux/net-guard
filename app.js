@@ -339,12 +339,10 @@ const state = {
   timeFilterHours: loadTimeFilter(),
 };
 
-/* ================== responder UI state ==================
- * These flags protect user input from being overwritten by auto-refresh.
- */
+/* ================== responder UI state ================== */
 const responderUi = {
-  whitelistDirty: false,     // user typed in whitelist but hasn't saved yet
-  whitelistFocused: false,   // user is actively editing whitelist
+  whitelistDirty: false,
+  whitelistFocused: false,
 };
 
 /* ================== safe DOM builder ================== */
@@ -359,8 +357,12 @@ function el(tag, attrs, ...children) {
       else if (k === "checked" || k === "selected" || k === "disabled") e[k] = Boolean(v);
       else if (k === "value") e.value = v;
       else if (k === "dataset" && typeof v === "object") Object.assign(e.dataset, v);
-      else if (k.startsWith("on") && typeof v === "function") {
-        e.addEventListener(k.slice(2).toLowerCase(), v);
+      else if (k.startsWith("on")) {
+        // SECURITY: only accept function handlers. Never setAttribute for
+        // any key beginning with "on" — a string handler would execute.
+        if (typeof v === "function") {
+          e.addEventListener(k.slice(2).toLowerCase(), v);
+        }
       } else if (v === true) e.setAttribute(k, "");
       else e.setAttribute(k, String(v));
     }
@@ -572,17 +574,6 @@ async function clearAllAlerts() {
   }
 }
 
-async function showLearnDiagnostics() {
-  try {
-    const data = await api("GET", "/api/learn/status");
-    if (data.active) return;   // nothing to show
-    // Only show when a recent attempt failed and the unit has logs
-    if (!data.log) return;
-    const lines = data.log.split("\n").filter(Boolean).slice(-15);
-    console.warn("learn unit last logs:\n" + lines.join("\n"));
-  } catch (_) {}
-}
-
 /* ================== main UI ================== */
 function renderApp() {
   stopAllTimers();
@@ -629,7 +620,6 @@ function renderApp() {
   app.appendChild(el("div", { id: "responder", class: "panel" }));
   app.appendChild(el("div", { id: "alerts", class: "panel" }));
   app.appendChild(el("div", { class: "panel advice" }, renderAdvice()));
-  setTimeout(showLearnDiagnostics, 500);
 
   startCountdown();
   refresh().finally(() => scheduleRefresh());
@@ -794,7 +784,6 @@ async function startLearn() {
     if (r.error || r.returncode !== 0) {
       const reason = r.error || r.stderr || ("rc=" + r.returncode);
       showToast(t("responder.saveFailed") + reason, "error");
-      // Surface the reason in the console for triage
       console.error("learn start failed:", r);
       return;
     }
@@ -919,7 +908,7 @@ function renderAlertRow(a) {
   );
 }
 
-/* ================== responder panel (FIXED) ================== */
+/* ================== responder panel ================== */
 let responderCache = null;
 
 async function refreshResponder() {
@@ -933,7 +922,6 @@ function buildResponderPanel(p, pol, banned) {
   p.dataset.built = "1";
   p.appendChild(el("h2", { text: t("responder.title") }));
 
-  // === 总开关 ===
   const enableCb = el("input", {
     type: "checkbox",
     id: "responder-enabled",
@@ -954,7 +942,6 @@ function buildResponderPanel(p, pol, banned) {
     )
   );
 
-  // === 后端 + 封禁时长 ===
   const backendSel = el("select", {
     id: "responder-backend",
     onChange: async (ev) => saveResponder({ backend: ev.target.value }),
@@ -989,7 +976,6 @@ function buildResponderPanel(p, pol, banned) {
     )
   );
 
-  // === 关键：SIGKILL 违规进程开关 ===
   const killCb = el("input", {
     type: "checkbox",
     id: "responder-kill-pid",
@@ -1009,7 +995,6 @@ function buildResponderPanel(p, pol, banned) {
     )
   );
 
-  // === 白名单 textarea ===
   const wlTa = el("textarea", {
     id: "responder-whitelist",
     class: "whitelist-input",
@@ -1043,7 +1028,6 @@ function buildResponderPanel(p, pol, banned) {
     )
   );
 
-  // === 封禁列表 ===
   p.appendChild(el("h3", { id: "responder-banned-title", text: t("responder.bannedTitle") }));
   const bannedWrap = el("div", { id: "responder-banned-wrap" });
   p.appendChild(bannedWrap);
@@ -1091,11 +1075,6 @@ function populateBannedList(wrap, banned) {
   wrap.appendChild(list);
 }
 
-/**
- * Update the responder panel — build once, then only refresh dynamic parts.
- * Protects the whitelist textarea and ban_seconds input from user-typing loss.
- */
-
 function renderResponderPanel(forceRebuild = false) {
   const p = document.getElementById("responder");
   if (!p) return;
@@ -1107,8 +1086,6 @@ function renderResponderPanel(forceRebuild = false) {
     buildResponderPanel(p, pol, banned);
     return;
   }
-
-  // ---- 就地更新 ----
 
   const cb = p.querySelector("#responder-enabled");
   if (cb && document.activeElement !== cb) {
@@ -1131,7 +1108,6 @@ function renderResponderPanel(forceRebuild = false) {
     ban.value = String(pol.ban_seconds ?? 3600);
   }
 
-  // ★ 更新 killCb 复选框状态
   const killCb = p.querySelector("#responder-kill-pid");
   if (killCb && document.activeElement !== killCb) {
     killCb.checked = Boolean(pol.kill_pid_on_critical);
@@ -1159,7 +1135,7 @@ async function saveResponder(patch) {
     showToast(t("responder.saveSuccess"), "info");
     if ("whitelist" in patch) responderUi.whitelistDirty = false;
     await refreshResponder();
-    renderResponderPanel(true);  // force rebuild so inputs reflect server state
+    renderResponderPanel(true);
     return true;
   } catch (e) {
     showToast(e.message, "error");

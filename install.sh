@@ -1,3 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+
+# Parse flags
+FORCE_RESET=0
+for arg in "$@"; do
+  case "$arg" in
+    --force-reset) FORCE_RESET=1 ;;
+    *) ;;
+  esac
+done
+
 # 1. Directories + user
 which auditd || sudo apt install auditd -y
 which conntrack || sudo apt install conntrack -y
@@ -19,7 +31,7 @@ sudo touch /var/log/net-guard/learn.log
 sudo chown root:netguard /var/log/net-guard/learn.log
 sudo chmod 640 /var/log/net-guard/learn.log
 
-# 2. Put files in place (copy from above)
+# 2. Put files in place
 sudo cp net_guard_api.py /usr/bin/net-guard/api/net_guard_api.py
 sudo cp index.html /usr/bin/net-guard/api/index.html
 sudo cp app.js /usr/bin/net-guard/api/app.js
@@ -30,7 +42,9 @@ sudo cp net-guard.service /etc/systemd/system/net-guard.service
 
 sudo cp net_guard_responder.py /usr/bin/net-guard/
 sudo chmod 755 /usr/bin/net-guard/net_guard_responder.py
-sudo chown root:root /usr/bin/net-guard/net_guard_responder.py /usr/bin/net-guard/api/net_guard_api.py /usr/bin/net-guard/api/app.js
+sudo chown root:root /usr/bin/net-guard/net_guard_responder.py \
+                    /usr/bin/net-guard/api/net_guard_api.py \
+                    /usr/bin/net-guard/api/app.js
 
 sudo mkdir -p /var/lib/net-guard
 sudo chown root:root /var/lib/net-guard
@@ -46,20 +60,31 @@ sudo chmod 644 /usr/bin/net-guard/api/*.html /usr/bin/net-guard/api/*.js /usr/bi
 sudo chmod 755 /usr/bin/net-guard/api/net_guard_api.py /usr/bin/net-guard/net_guard.py
 sudo chown root:root /usr/bin/net-guard/api/*
 
-# 4. audit rules + initial baseline (first-time only)
-sudo rm /etc/net-guard/learned_baseline.json
-sudo touch /etc/net-guard/learned_baseline.json
-echo "{}" | sudo tee -a /etc/net-guard/learned_baseline.json
+# 4. audit rules + initial baseline
+if [ "$FORCE_RESET" = "1" ]; then
+  echo "→ --force-reset: wiping learned_baseline.json and responder_state.json"
+  sudo rm -f /etc/net-guard/learned_baseline.json
+  sudo rm -f /var/lib/net-guard/responder_state.json
+fi
+
+# Create the learned baseline only if missing (never clobber existing data)
+if [ ! -f /etc/net-guard/learned_baseline.json ]; then
+  echo "{}" | sudo tee /etc/net-guard/learned_baseline.json > /dev/null
+fi
 sudo chown netguard:netguard /etc/net-guard/learned_baseline.json
 
-sudo rm /var/lib/net-guard/responder_state.json
-sudo touch /var/lib/net-guard/responder_state.json
-echo "{}" | sudo tee -a /var/lib/net-guard/responder_state.json
+# Create the responder state only if missing
+if [ ! -f /var/lib/net-guard/responder_state.json ]; then
+  echo "{}" | sudo tee /var/lib/net-guard/responder_state.json > /dev/null
+fi
 sudo chown root:root /var/lib/net-guard/responder_state.json
 
 sudo python3 /usr/bin/net-guard/net_guard.py --setup-audit
-#sudo -u netguard python3 /usr/bin/net-guard/net_guard.py --learn --duration 1800
-sudo -u netguard python3 /usr/bin/net-guard/net_guard.py --learn --duration 60
+# Initial learn pass (only if the learned baseline is empty, so re-runs
+# don't wipe previously-learned data)
+if [ "$(sudo cat /etc/net-guard/learned_baseline.json)" = "{}" ]; then
+  sudo -u netguard python3 /usr/bin/net-guard/net_guard.py --learn --duration 60
+fi
 
 # 5. Start services
 sudo systemctl daemon-reload
@@ -74,11 +99,19 @@ sudo systemctl restart net-guard-api.service
 # 6. Get the token and open the dashboard
 sleep 5
 
-echo "API TOKEN: "
-sudo cat /run/net-guard/api_token
+if [ -f /run/net-guard/api_token ]; then
+  echo "API TOKEN:"
+  sudo cat /run/net-guard/api_token
+  echo ""
+else
+  echo "WARNING: /run/net-guard/api_token not found."
+  echo "         Check: sudo systemctl status net-guard-api"
+  echo "         Then:  sudo journalctl -u net-guard-api -n 50"
+fi
+
 echo ""
 echo "→ copy the value; open http://127.0.0.1:8443/ and paste it"
 echo ""
 echo "Remote : ssh -L 8443:127.0.0.1:8443 user@server"
-echo "then, http://127.0.0.1:8443"
-echo "" 
+echo "then,   http://127.0.0.1:8443"
+echo ""

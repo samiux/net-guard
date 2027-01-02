@@ -36,7 +36,7 @@ DEFAULT_POLICY = {
     "ipset_name": "netguard_block",
     "firewalld_zone": "",
     "only_shell_outbound": False,
-    "kill_pid_on_critical": False,   # 默认关闭，启用后对 CRITICAL 直接 SIGKILL 违规进程
+    "kill_pid_on_critical": False,
 }
 
 # Linux inotify constants
@@ -51,6 +51,7 @@ _libc.inotify_init1.restype = ctypes.c_int
 _libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
 _libc.inotify_add_watch.restype = ctypes.c_int
 
+
 def setup_inotify(path: Path):
     """Create inotify fd watching the directory of the alert log."""
     fd = _libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
@@ -59,10 +60,7 @@ def setup_inotify(path: Path):
         raise OSError(err, f"inotify_init1 failed: {os.strerror(err)}")
     # Watch the DIRECTORY, not the file — survives log rotation / rename
     watch_dir = str(path.parent).encode()
-    wd = _libc.inotify_add_watch(
-        fd, watch_dir,
-        IN_MODIFY | IN_CLOSE_WRITE,
-    )
+    wd = _libc.inotify_add_watch(fd, watch_dir, IN_MODIFY | IN_CLOSE_WRITE)
     if wd < 0:
         err = ctypes.get_errno()
         os.close(fd)
@@ -76,7 +74,6 @@ def wait_for_change(fd: int, timeout: float) -> bool:
         r, _, _ = select.select([fd], [], [], timeout)
         if not r:
             return False
-        # Drain all pending events
         try:
             os.read(fd, 4096)
         except BlockingIOError:
@@ -85,31 +82,32 @@ def wait_for_change(fd: int, timeout: float) -> bool:
     except (OSError, ValueError):
         return False
 
+
 # ==================== Kill safety ====================
-# PIDs that must NEVER be killed under any circumstance.
-_PROTECTED_PIDS = {1}  # PID 1 = init / systemd
+_PROTECTED_PIDS = {1}
 
 
 def _is_safe_to_kill(pid: int) -> bool:
     """Return True only if it is safe to SIGKILL this PID."""
     if pid <= 1:
-        return False             # PID 0 or 1 — never kill
+        return False
     if pid == os.getpid():
-        return False             # never kill self
+        return False
     if pid == os.getppid():
-        return False             # never kill parent
+        return False
     if pid in _PROTECTED_PIDS:
         return False
     try:
         if os.getpgrp() == pid:
-            return False         # never kill our process group leader
+            return False
     except OSError:
         pass
-    # Walk ancestors: refuse if pid is any of our ancestors
+    # Walk ancestors. If we cannot verify ancestry (e.g. /proc read error),
+    # refuse to kill — a false negative is far cheaper than killing init.
     try:
         cur = os.getpid()
         seen = set()
-        for _ in range(32):
+        for _ in range(64):
             if cur in seen or cur <= 1:
                 break
             seen.add(cur)
@@ -117,22 +115,19 @@ def _is_safe_to_kill(pid: int) -> bool:
                 with open(f"/proc/{cur}/stat") as f:
                     ppid = int(f.read().rsplit(")", 1)[1].split()[1])
             except (OSError, ValueError, IndexError):
-                break
+                return False
             if pid == ppid:
                 return False
             cur = ppid
     except OSError:
-        pass
+        return False
     return True
 
 
 def _try_kill_pid(pid: int, ip: str) -> None:
-    """
-    Attempt to SIGKILL `pid`, with safety checks and full logging.
-    Never raises — failures are logged and swallowed.
-    """
+    """SIGKILL `pid`, with safety checks and full logging. Never raises."""
     if not _is_safe_to_kill(pid):
-        log(f"拒绝终止 pid={pid}（受保护：init/self/parent）ip={ip}")
+        log(f"拒绝终止 pid={pid}（受保护：init/self/parent/无法验证）ip={ip}")
         return
     try:
         os.kill(pid, signal.SIGKILL)
@@ -144,8 +139,11 @@ def _try_kill_pid(pid: int, ip: str) -> None:
     except Exception as e:
         log(f"终止 pid={pid} 失败: {e}")
 
+
 def log(msg: str) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # Strip CR/LF to prevent log injection via attacker-controlled fields
+    msg = msg.replace("\r", " ").replace("\n", " ")
     line = f"[{ts}] {msg}"
     try:
         print(line, flush=True)
@@ -157,6 +155,7 @@ def log(msg: str) -> None:
             f.write(line + "\n")
     except OSError:
         pass
+
 
 def run(argv, timeout=15):
     try:
@@ -200,33 +199,16 @@ def is_whitelisted(ip: str, policy: dict) -> bool:
 
 
 # ==================== "Do not ban" policy ====================
-# Ranges we should NEVER auto-ban:
-#   - Loopback (banning self = broken responder)
-#   - RFC 1918 private (banning internal services)
-#   - Link-local (banning garbage)
-#   - CGN (carrier-grade NAT, user is behind it)
-#   - Multicast / reserved
-#
-# Deliberately EXCLUDED from this list:
-#   - TEST-NET-1/2/3 (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24)
-#     These are documentation addresses; safe test targets. A real attacker
-#     won't have services there, but a test harness might. Ban is safe.
 _DO_NOT_BAN_CIDRS = (
-    # IPv4 loopback
     "127.0.0.0/8",
-    # IPv4 RFC 1918 private
     "10.0.0.0/8",
     "172.16.0.0/12",
     "192.168.0.0/16",
-    # IPv4 link-local (APIPA)
     "169.254.0.0/16",
-    # IPv4 CGN (carrier-grade NAT — mobile / ISP)
     "100.64.0.0/10",
-    # IPv4 multicast and reserved
     "224.0.0.0/4",
     "240.0.0.0/4",
     "0.0.0.0/8",
-    # IPv6 equivalents
     "::1/128",
     "fe80::/10",
     "fc00::/7",
@@ -235,11 +217,6 @@ _DO_NOT_BAN_CIDRS = (
 
 
 def is_do_not_ban_ip(addr) -> bool:
-    """
-    Return True if this address belongs to a range we should NEVER ban.
-
-    Accepts an ipaddress.ip_address object.
-    """
     for cidr in _DO_NOT_BAN_CIDRS:
         try:
             if addr in ipaddress.ip_network(cidr, strict=False):
@@ -247,6 +224,7 @@ def is_do_not_ban_ip(addr) -> bool:
         except ValueError:
             continue
     return False
+
 
 # ==================== 状态文件 ====================
 def _load_state() -> dict:
@@ -275,7 +253,7 @@ def _is_banned_now(entry: dict) -> bool:
         return False
     seconds = int(entry.get("seconds", 0) or 0)
     if seconds <= 0:
-        return True  # permanent
+        return True
     try:
         banned_at = datetime.fromisoformat(entry["banned_at"])
         return (datetime.now() - banned_at).total_seconds() < seconds
@@ -289,15 +267,12 @@ def cleanup_expired() -> None:
     if len(kept) != len(state):
         _save_state(kept)
 
+
 # ==================== 动态探测 nftables 表族 ====================
 _DETECTED_TABLE = None
 
 
 def detect_nft_table(policy: dict) -> str:
-    """
-    探测当前 nftables 中存在的 filter 表，返回 '族 表名' 字符串。
-    优先使用 policy 中显式配置的；否则依次探测 inet filter、ip filter。
-    """
     explicit = policy.get("nft_table", "").strip()
     if explicit:
         parts = explicit.split()
@@ -305,26 +280,21 @@ def detect_nft_table(policy: dict) -> str:
             r = run(["nft", "list", "table", *parts])
             if r and r.returncode == 0:
                 return explicit
-
-    # 自动探测
     for candidate in ("inet filter", "ip filter"):
         parts = candidate.split()
         r = run(["nft", "list", "table", *parts])
         if r and r.returncode == 0:
             log(f"nftables 探测成功: 使用表 '{candidate}'")
             return candidate
-
     log("nftables 探测失败: 未找到 inet filter 或 ip filter 表。")
     return ""
 
-# ==================== 后端 1：nftables ====================
 
+# ==================== 后端 1：nftables ====================
 def _nft_rule_exists(chain: str, match_clause: list, table_parts: list) -> bool:
-    """检查链中是否已有同样的 drop 规则，避免重复插入。"""
     r = run(["nft", "list", "chain", *table_parts, chain])
     if not r or r.returncode != 0:
         return False
-    # 简化的存在性检测：检查 match_clause 的关键 token 是否在输出中
     needle = " ".join(match_clause)
     return needle in r.stdout
 
@@ -342,7 +312,6 @@ def nft_ensure_set(policy: dict) -> bool:
 
     r = run(["nft", "list", "set", *table_parts, set_name])
     if r and r.returncode == 0:
-        # set 已存在；仍需确保链上有 drop 规则
         _ensure_nft_drop_rules(policy, table_parts, set_name)
         return True
 
@@ -361,43 +330,29 @@ def nft_ensure_set(policy: dict) -> bool:
 
 
 def _ensure_nft_drop_rules(policy: dict, table_parts: list, set_name: str) -> None:
-    """
-    在 input 和 output 链的最前面插入 drop 规则。
-    - INPUT:  ip saddr @set drop  → 阻止 C2 → 受害机
-    - OUTPUT: ip daddr @set drop  → 阻止受害机 → C2（这是杀死反向 shell 的关键）
-    用 `nft insert rule`（默认位置 0）确保先于任何 established accept 规则执行。
-    """
-    # INPUT
     in_clause = ["ip", "saddr", "@" + set_name, "drop"]
     if not _nft_rule_exists("input", in_clause, table_parts):
         run(["nft", "insert", "rule", *table_parts, "input"] + in_clause)
         log(f"已插入 INPUT 链 drop 规则（ip saddr @{set_name}）")
     else:
-        log(f"INPUT 链已存在 drop 规则，跳过")
+        log("INPUT 链已存在 drop 规则，跳过")
 
-    # OUTPUT
     out_clause = ["ip", "daddr", "@" + set_name, "drop"]
     if not _nft_rule_exists("output", out_clause, table_parts):
         run(["nft", "insert", "rule", *table_parts, "output"] + out_clause)
         log(f"已插入 OUTPUT 链 drop 规则（ip daddr @{set_name}）")
     else:
-        log(f"OUTPUT 链已存在 drop 规则，跳过")
+        log("OUTPUT 链已存在 drop 规则，跳过")
 
 
 def kill_existing_connections(ip: str) -> None:
-    """
-    用 conntrack 强制删除该 IP 的所有连接跟踪条目。
-    这样即使新包侥幸绕过了 drop 规则，内核也会因为找不到状态而丢弃
-    或发 RST，已建立的连接会被立即切断。
-    """
     for direction, flag in (("目的", "-d"), ("源", "-s")):
         r = run(["conntrack", "-D", flag, ip], timeout=5)
         if r and r.returncode == 0:
-            # conntrack -D 成功时输出若干行
             lines = (r.stdout or "").strip().splitlines()
             log(f"conntrack: 删除{direction}为 {ip} 的 {len(lines)} 条连接跟踪条目")
         elif r and "0 flow entries have been deleted" in (r.stdout or ""):
-            pass  # nothing to delete, not an error
+            pass
         elif r is None:
             log("conntrack 命令不可用（未安装 conntrack-tools？）")
             return
@@ -409,7 +364,6 @@ def nft_ban(ip: str, seconds: int, policy: dict) -> bool:
     table_parts = _DETECTED_TABLE.split()
     set_name = policy["nft_set"]
 
-    # 先 delete 再 add，保证每次触发都刷新 timeout（延长封禁）
     run(["nft", "delete", "element", *table_parts, set_name, "{", ip, "}"])
 
     if seconds > 0:
@@ -422,7 +376,6 @@ def nft_ban(ip: str, seconds: int, policy: dict) -> bool:
         log(f"nft 封禁 {ip} 失败: {r.stderr if r else 'no output'}")
         return False
 
-    # ★ 关键：立即切断已建立的连接
     kill_existing_connections(ip)
     return True
 
@@ -434,6 +387,7 @@ def nft_unban(ip: str, policy: dict) -> bool:
     set_name = policy["nft_set"]
     r = run(["nft", "delete", "element", *table_parts, set_name, "{", ip, "}"])
     return bool(r and r.returncode == 0)
+
 
 # ==================== 后端 2：iptables + ipset ====================
 def ipset_ensure(policy: dict) -> bool:
@@ -452,8 +406,6 @@ def ipset_ensure(policy: dict) -> bool:
 
 
 def _ensure_iptables_rules(policy: dict, name: str) -> None:
-    """在 INPUT 和 OUTPUT 链的第 1 位置插入规则（而非追加到末尾）。"""
-    # 检查是否已有
     def rule_exists(chain: str, direction_flag: str) -> bool:
         r = run(["iptables", "-S", chain])
         if not r or r.returncode != 0:
@@ -476,7 +428,7 @@ def iptables_ban(ip: str, seconds: int, policy: dict) -> bool:
     if not ipset_ensure(policy):
         return False
     name = policy["ipset_name"]
-    run(["ipset", "del", name, ip])  # 忽略失败
+    run(["ipset", "del", name, ip])
     if seconds > 0:
         argv = ["ipset", "add", name, ip, "timeout", str(seconds)]
     else:
@@ -485,9 +437,9 @@ def iptables_ban(ip: str, seconds: int, policy: dict) -> bool:
     if not (r and r.returncode == 0):
         log(f"ipset 封禁 {ip} 失败: {r.stderr if r else 'no output'}")
         return False
-    # ★ 立即切断已建立连接
     kill_existing_connections(ip)
     return True
+
 
 def iptables_unban(ip: str, policy: dict) -> bool:
     name = policy["ipset_name"]
@@ -499,13 +451,11 @@ def iptables_unban(ip: str, policy: dict) -> bool:
 def firewalld_ban(ip: str, seconds: int, policy: dict) -> bool:
     zone = policy.get("firewalld_zone") or ""
     rich = f'rule family="ipv4" source address="{ip}" drop'
-    # Remove first (ignore failure)
     del_argv = ["firewall-cmd"]
     if zone:
         del_argv += [f"--zone={zone}"]
     del_argv += [f"--remove-rich-rule={rich}"]
     run(del_argv)
-    # Add with fresh timeout
     add_argv = ["firewall-cmd"]
     if zone:
         add_argv += [f"--zone={zone}"]
@@ -544,30 +494,11 @@ def dispatch_ban(ip: str, seconds: int, policy: dict) -> bool:
 
 # ==================== 告警解析 ====================
 def extract_ips_from_alert(obj: dict) -> list:
-    """
-    Return list of IPs that should be banned for this alert.
-
-    Design:
-      - Gateway mode (forward_suspicious_port): ban the DESTINATION (C2).
-      - Local audit mode (shell_outbound, suspicious_port): ban the REMOTE IP.
-
-    Security:
-      - Only IPs validated via ipaddress.ip_address before return.
-      - Loopback / private / link-local / CGN / multicast / reserved ranges
-        are excluded (banning them would be harmful or useless).
-      - TEST-NET ranges are bannable — they're safe test targets.
-      - Malformed data returns [] (skip).
-
-    Returns [] silently when the alert isn't actionable. Callers should
-    distinguish "not actionable" from "banned" via logs elsewhere.
-    """
     atype = obj.get("type", "")
     if obj.get("severity") != "CRITICAL":
         return []
-
     data = obj.get("data", obj)
 
-    # Gateway mode: ban the destination
     if atype == "forward_suspicious_port":
         dst_ip = data.get("remote_ip", "")
         if not dst_ip or dst_ip == "?":
@@ -580,7 +511,6 @@ def extract_ips_from_alert(obj: dict) -> list:
             return []
         return [dst_ip]
 
-    # Standalone mode
     if atype not in ("shell_outbound", "suspicious_port"):
         return []
     rip = data.get("remote_ip", "")
@@ -593,6 +523,7 @@ def extract_ips_from_alert(obj: dict) -> list:
     if is_do_not_ban_ip(addr):
         return []
     return [rip]
+
 
 def read_new_alerts(offset):
     try:
@@ -626,15 +557,10 @@ def read_new_alerts(offset):
             continue
     return out, new_offset
 
+
 # ==================== 封禁 / 延长 ====================
 def handle_ban(ip: str, seconds: int, policy: dict,
                reason: str, extra: dict = None) -> None:
-    """
-    Ban `ip` for `seconds`, save state, and log with optional context.
-
-    `extra` is a dict of additional context fields (e.g. mode, src_ip) that
-    will be appended to the log line. Default None.
-    """
     state = _load_state()
     was_banned = _is_banned_now(state.get(ip))
     ok = dispatch_ban(ip, seconds, policy)
@@ -673,6 +599,7 @@ def handle_ban(ip: str, seconds: int, policy: dict,
             f"原因={reason}{extra_str}")
     _save_state(state)
 
+
 # ==================== 主循环 ====================
 def main():
     ap = argparse.ArgumentParser(description="Net Guard Responder")
@@ -684,8 +611,6 @@ def main():
     policy = load_policy()
     offset = ALERT_LOG.stat().st_size if ALERT_LOG.exists() else 0
 
-    # Try to set up inotify. If it fails (e.g. unusual filesystem),
-    # fall back to pure polling with the given interval.
     try:
         inotify_fd = setup_inotify(ALERT_LOG)
         use_inotify = True
@@ -707,25 +632,32 @@ def main():
             if iterations % 300 == 0:
                 cleanup_expired()
 
+            # Clamp ban_seconds once per policy load. A hand-edited
+            # responder.json with a string or huge number must not crash
+            # the alert loop.
+            raw_secs = policy.get("ban_seconds", 3600)
+            try:
+                ban_secs = max(0, min(86400 * 30, int(raw_secs)))
+            except (TypeError, ValueError):
+                ban_secs = 3600
+
             if not policy.get("enabled"):
                 if args.once:
                     break
                 if use_inotify:
-                    wait_for_audit_change(inotify_fd, args.interval)
+                    wait_for_change(inotify_fd, args.interval)
                 else:
                     time.sleep(args.interval)
                 continue
 
             alerts, offset = read_new_alerts(offset)
             for obj in alerts:
-                # --- extract PID once per alert ---
                 data = obj.get("data", obj)
                 try:
                     alert_pid = int(data.get("pid", 0) or 0)
                 except (TypeError, ValueError):
                     alert_pid = 0
 
-                # --- extract IPs (may be empty if nothing to ban) ---
                 ips = extract_ips_from_alert(obj)
 
                 for ip in ips:
@@ -733,15 +665,13 @@ def main():
                         log(f"跳过白名单 IP: {ip}")
                         continue
 
-                    secs = int(policy.get("ban_seconds", 3600))
                     extra = {}
                     if obj.get("mode") == "gateway":
                         extra["mode"] = "gateway"
                         extra["src_ip"] = data.get("src_ip", "")
-                    handle_ban(ip, secs, policy,
+                    handle_ban(ip, ban_secs, policy,
                                obj.get("type", "?"), extra=extra)
 
-                    # --- kill the offending process (optional) ---
                     if (policy.get("kill_pid_on_critical", False)
                             and alert_pid > 0):
                         _try_kill_pid(alert_pid, ip)
@@ -757,11 +687,12 @@ def main():
 
         if use_inotify:
             try:
-                wait_for_audit_change(inotify_fd, max(5.0, args.interval))
+                wait_for_change(inotify_fd, max(5.0, args.interval))
             except Exception:
                 time.sleep(args.interval)
         else:
             time.sleep(args.interval)
+
 
 if __name__ == "__main__":
     main()

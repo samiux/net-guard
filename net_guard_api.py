@@ -40,8 +40,11 @@ MAX_HOST_LEN = 255
 HANDLER_TIMEOUT = 30
 MAX_CONNECTIONS = 50
 STATUS_CACHE_TTL = 1.0
+LEARN_STATUS_CACHE_TTL = 5.0
 RATE_WINDOW = 60
 RATE_MAX = 10
+GET_RATE_WINDOW = 60
+GET_RATE_MAX = 120
 MAX_ALERTS_RETURN = 2000
 ALERTS_READ_WINDOW = 4 * 1024 * 1024  # bytes
 
@@ -56,6 +59,9 @@ _action_times = defaultdict(list)
 _status_cache = {"ts": 0.0, "value": None}
 _status_lock = threading.Lock()
 
+_learn_status_cache = {"ts": 0.0, "value": None}
+_learn_status_lock = threading.Lock()
+
 
 def sanitize_log(s, max_len: int = 512) -> str:
     if not isinstance(s, str):
@@ -63,22 +69,35 @@ def sanitize_log(s, max_len: int = 512) -> str:
     return re.sub(r"[^\x20-\x7E]", " ", s)[:max_len]
 
 
-def rate_check(key: str) -> bool:
+def rate_check(key: str, max_hits: int = RATE_MAX, window: int = RATE_WINDOW) -> bool:
     now = time.time()
     with _rate_lock:
         times = _action_times[key]
-        times[:] = [t for t in times if now - t < RATE_WINDOW]
-        if len(times) >= RATE_MAX:
+        times[:] = [t for t in times if now - t < window]
+        if len(times) >= max_hits:
             return False
         times.append(now)
         return True
 
 
+def atomic_write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / (f".{path.name}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    os.replace(tmp, path)
+
+
 def publish_token(token: str) -> None:
     try:
-        TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(TOKEN_FILE.parent, 0o700)
-        tmp = TOKEN_FILE.parent / ".api_token.tmp"
+        parent = TOKEN_FILE.parent
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Only chmod if it is a real directory (do not follow symlinks)
+        try:
+            if parent.is_dir() and not parent.is_symlink():
+                os.chmod(parent, 0o700)
+        except OSError:
+            pass
+        tmp = parent / ".api_token.tmp"
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         try:
             os.write(fd, token.encode("ascii"))
@@ -241,6 +260,7 @@ def count_recent(alerts, hours=1):
             c[a["severity"]] += 1
     return c
 
+
 def learn_is_active() -> bool:
     try:
         r = subprocess.run(
@@ -250,6 +270,7 @@ def learn_is_active() -> bool:
         return r.returncode == 0
     except Exception:
         return False
+
 
 def get_status() -> dict:
     alerts = parse_alerts(tail_alert_log())
@@ -295,6 +316,42 @@ def invalidate_status_cache() -> None:
         _status_cache["value"] = None
 
 
+def get_learn_status() -> dict:
+    info = {"active": service_active("net-guard-learn.service")}
+    try:
+        r = subprocess.run(
+            ["/usr/bin/systemctl", "is-active", "net-guard-learn.service"],
+            capture_output=True, text=True, timeout=5, shell=False,
+        )
+        info["state"] = (r.stdout or "").strip() or "unknown"
+    except Exception:
+        info["state"] = "unknown"
+    # NOTE: the journal log is deliberately NOT returned here.
+    # It can contain command lines, paths or env vars that should not
+    # be exposed to a web session. Use `journalctl -u net-guard-learn`
+    # on the host if you need to triage a learn failure.
+    return info
+
+
+def get_learn_status_cached() -> dict:
+    now = time.time()
+    with _learn_status_lock:
+        if (now - _learn_status_cache["ts"] < LEARN_STATUS_CACHE_TTL
+                and _learn_status_cache["value"] is not None):
+            return _learn_status_cache["value"]
+    val = get_learn_status()
+    with _learn_status_lock:
+        _learn_status_cache["ts"] = now
+        _learn_status_cache["value"] = val
+    return val
+
+
+def invalidate_learn_status_cache() -> None:
+    with _learn_status_lock:
+        _learn_status_cache["ts"] = 0.0
+        _learn_status_cache["value"] = None
+
+
 def validate_duration(v) -> int:
     try:
         n = int(v)
@@ -319,6 +376,20 @@ def host_is_local(host: str) -> bool:
     else:
         hostname = host.split(":")[0]
     return hostname in {"127.0.0.1", "localhost", "[::1]", "::1"}
+
+
+def origin_is_local(origin: str) -> bool:
+    """Return True if the Origin header points at loopback."""
+    if not origin or origin == "null":
+        return False
+    try:
+        u = urlparse(origin)
+    except Exception:
+        return False
+    if u.scheme not in ("http", "https"):
+        return False
+    host = u.hostname or ""
+    return host in {"127.0.0.1", "localhost", "::1"}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -387,6 +458,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_json({"error": "invalid host"}, 400); return False
         if not host_is_local(host):
             self.send_json({"error": "forbidden host"}, 403); return False
+        # Defense-in-depth: reject cross-origin requests when Origin is present
+        origin = self.headers.get("Origin")
+        if origin and not origin_is_local(origin):
+            self.send_json({"error": "forbidden origin"}, 403); return False
         return True
 
     def check_auth(self) -> bool:
@@ -419,9 +494,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
 
         if path == "/api/status":
+            if not rate_check("get_status", max_hits=GET_RATE_MAX, window=GET_RATE_WINDOW):
+                return self.send_json({"error": "rate limit"}, 429)
             return self.send_json(get_status_cached())
 
         if path == "/api/alerts":
+            if not rate_check("get_alerts", max_hits=GET_RATE_MAX, window=GET_RATE_WINDOW):
+                return self.send_json({"error": "rate limit"}, 429)
             qs = parse_qs(parsed.query)
             try:
                 limit = min(MAX_ALERTS_RETURN, max(1, int(qs.get("limit", ["200"])[0])))
@@ -455,27 +534,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_json({"policy": policy, "banned": state})
 
         if path == "/api/learn/status":
-            info = {"active": service_active("net-guard-learn.service")}
-            try:
-                r = subprocess.run(
-                    ["/usr/bin/systemctl", "is-active",
-                     "net-guard-learn.service"],
-                    capture_output=True, text=True, timeout=5, shell=False,
-                )
-                info["state"] = (r.stdout or "").strip() or "unknown"
-            except Exception:
-                info["state"] = "unknown"
-            # last 30 lines of the learn unit's journal — safe-ish, sanitized
-            try:
-                r = subprocess.run(
-                    ["/usr/bin/journalctl", "-u", "net-guard-learn",
-                     "-n", "30", "--no-pager", "--output=cat"],
-                    capture_output=True, text=True, timeout=5, shell=False,
-                )
-                info["log"] = sanitize_log(r.stdout, 4096)
-            except Exception:
-                info["log"] = ""
-            return self.send_json(info)
+            if not rate_check("get_learn_status", max_hits=GET_RATE_MAX, window=GET_RATE_WINDOW):
+                return self.send_json({"error": "rate limit"}, 429)
+            return self.send_json(get_learn_status_cached())
 
         self.send_error(404)
 
@@ -529,54 +590,67 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json({"error": "learn already active"}, 409)
             if not rate_check("learn"):
                 return self.send_json({"error": "rate limit"}, 429)
-
-            # Sanity check: the destination directory must exist for
-            # ReadWritePaths=/etc/net-guard to work in the transient unit.
             if not Path("/etc/net-guard").is_dir():
                 return self.send_json(
                     {"error": "/etc/net-guard missing — run installation steps"}, 500)
 
+            logf = None
             try:
                 logf = open("/var/log/net-guard/learn.log", "ab", buffering=0)
-                p = subprocess.Popen(
-                    ["/usr/bin/python3", "/usr/bin/net-guard/net_guard.py",
-                     "--learn", "--duration", str(dur)],
+                pop_kwargs = dict(
                     stdout=logf, stderr=subprocess.STDOUT,
                     stdin=subprocess.DEVNULL,
                     start_new_session=True,
                     cwd="/",
                     close_fds=True,
                 )
-                return self.send_json({"returncode": 0, "pid": p.pid, "stdout": "", "stderr": ""})
-                out = {
-                    "returncode": r.returncode,
-                    "stdout": sanitize_log(r.stdout, 1024),
-                    "stderr": sanitize_log(r.stderr, 1024),
-                }
-                if r.returncode != 0:
-                    # Signal the frontend that we failed — include the actual reason.
-                    out["error"] = (
-                        "systemd-run failed (rc=" + str(r.returncode) + "). "
-                        "See journalctl -u net-guard-api. "
-                        "stderr=" + sanitize_log(r.stderr, 256)
-                    )
-                    log_action("learn", f"duration={dur} FAILED",
-                               {"error": out["error"]}, client)
-                else:
-                    log_action("learn", f"duration={dur}",
-                               {"returncode": 0}, client)
+                # Drop privileges when running as root. If the API is already
+                # unprivileged, run the child as the same user.
+                if os.geteuid() == 0:
+                    pop_kwargs["user"] = "netguard"
+                    pop_kwargs["group"] = "netguard"
+
+                p = subprocess.Popen(
+                    ["/usr/bin/python3", "/usr/bin/net-guard/net_guard.py",
+                     "--learn", "--duration", str(dur)],
+                    **pop_kwargs,
+                )
+                # The child has its own copy of the fd; close the parent's.
+                logf.close()
+                logf = None
+
+                # Give the child a moment to fail fast (missing file, bad
+                # args). If it is still alive after 0.2 s, report success —
+                # the dashboard will show learn=false on the next refresh if
+                # it dies later.
+                time.sleep(0.2)
+                rc = p.poll()
                 invalidate_status_cache()
-                return self.send_json(out)
-            except subprocess.TimeoutExpired:
+                invalidate_learn_status_cache()
+                if rc is not None:
+                    err = f"learn process exited immediately (rc={rc})"
+                    log_action("learn", f"duration={dur} FAILED",
+                               {"error": err}, client)
+                    return self.send_json({
+                        "returncode": rc, "pid": p.pid,
+                        "stdout": "", "stderr": "", "error": err,
+                    })
                 log_action("learn", f"duration={dur}",
-                           {"error": "timeout"}, client)
-                return self.send_json(
-                    {"error": "systemd-run timed out"}, 504)
+                           {"returncode": 0}, client)
+                return self.send_json({
+                    "returncode": 0, "pid": p.pid,
+                    "stdout": "", "stderr": "",
+                })
             except Exception as e:
-                log_action("learn", f"duration={dur}",
-                           {"error": str(e)}, client)
-                return self.send_json(
-                    {"error": sanitize_log(str(e), 256)}, 500)
+                if logf is not None:
+                    try:
+                        logf.close()
+                    except OSError:
+                        pass
+                err = sanitize_log(str(e), 256)
+                log_action("learn", f"duration={dur} FAILED",
+                           {"error": err}, client)
+                return self.send_json({"error": err}, 500)
 
         if path == "/api/responder/config":
             if not rate_check("responder_config"):
@@ -599,7 +673,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
             update = {k: v for k, v in data.items() if k in allowed_keys}
 
-            # 逐个字段校验
             if "backend" in update and update["backend"] not in (
                 "nftables", "iptables", "firewalld"
             ):
@@ -654,7 +727,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     cleaned.append(entry)
                 update["whitelist"] = cleaned
 
-            # 读取现有策略，合并更新
             try:
                 current = (json.loads(RESPONDER_POLICY.read_text())
                            if RESPONDER_POLICY.exists() else {})
@@ -663,10 +735,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             current.update(update)
 
             try:
-                RESPONDER_POLICY.parent.mkdir(parents=True, exist_ok=True)
-                RESPONDER_POLICY.write_text(
-                    json.dumps(current, indent=2, ensure_ascii=False)
-                )
+                atomic_write_json(RESPONDER_POLICY, current)
             except OSError as e:
                 return self.send_json(
                     {"error": sanitize_log(str(e), 256)}, 500)
@@ -685,7 +754,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     with ALERT_LOG.open("r", errors="replace") as f:
                         count = sum(1 for _ in f)
                 with ALERT_LOG.open("w") as f:
-                    pass  # truncate
+                    pass
                 log_action("clear_alerts", "alerts.log", {"returncode": 0}, client)
                 invalidate_status_cache()
                 return self.send_json({"ok": True, "cleared": count})

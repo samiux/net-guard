@@ -53,7 +53,7 @@ Most intrusion detection on Linux focuses on **inbound** traffic. But the intere
 - A service account executing a shell interpreter it has never executed before.
 - A brand-new outbound destination that was not present in the learned baseline.
 
-Net Guard is designed to surface exactly those signals with **low ceremony** — no agent, no cloud, no dependencies beyond `auditd`, `conntrack`, and a Python 3 standard library.
+Net Guard is designed to surface exactly those signals with **low ceremony** — no agent, no cloud, no dependencies beyond `auditd`, `conntrack`, and a Python 3 (v3.9+) standard library.
 
 ---
 
