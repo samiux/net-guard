@@ -36,6 +36,8 @@ sudo mkdir -p /var/lib/net-guard
 sudo chown root:root /var/lib/net-guard
 sudo chmod 700 /var/lib/net-guard
 
+sudo cp net-guard /etc/logrotate.d/
+
 sudo cp net-guard-responder.service /etc/systemd/system/
 
 # 3. Permissions

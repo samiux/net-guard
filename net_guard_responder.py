@@ -16,6 +16,10 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+# --- inotify support (zero external deps, ctypes only) ---
+import ctypes
+import ctypes.util
+import select
 
 ALERT_LOG = Path("/var/log/net-guard/alerts.log")
 POLICY_FILE = Path("/etc/net-guard/responder.json")
@@ -35,18 +39,124 @@ DEFAULT_POLICY = {
     "kill_pid_on_critical": False,   # 默认关闭，启用后对 CRITICAL 直接 SIGKILL 违规进程
 }
 
+# Linux inotify constants
+IN_MODIFY       = 0x00000002
+IN_CLOSE_WRITE  = 0x00000008
+IN_NONBLOCK     = 0x00000800
+IN_CLOEXEC      = 0x00080000
+
+_libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+_libc.inotify_init1.argtypes = [ctypes.c_int]
+_libc.inotify_init1.restype = ctypes.c_int
+_libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+_libc.inotify_add_watch.restype = ctypes.c_int
+
+def setup_inotify(path: Path):
+    """Create inotify fd watching the directory of the alert log."""
+    fd = _libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"inotify_init1 failed: {os.strerror(err)}")
+    # Watch the DIRECTORY, not the file — survives log rotation / rename
+    watch_dir = str(path.parent).encode()
+    wd = _libc.inotify_add_watch(
+        fd, watch_dir,
+        IN_MODIFY | IN_CLOSE_WRITE,
+    )
+    if wd < 0:
+        err = ctypes.get_errno()
+        os.close(fd)
+        raise OSError(err, f"inotify_add_watch failed: {os.strerror(err)}")
+    return fd
+
+
+def wait_for_change(fd: int, timeout: float) -> bool:
+    """Return True if the file changed, False if timeout."""
+    try:
+        r, _, _ = select.select([fd], [], [], timeout)
+        if not r:
+            return False
+        # Drain all pending events
+        try:
+            os.read(fd, 4096)
+        except BlockingIOError:
+            pass
+        return True
+    except (OSError, ValueError):
+        return False
+
+# ==================== Kill safety ====================
+# PIDs that must NEVER be killed under any circumstance.
+_PROTECTED_PIDS = {1}  # PID 1 = init / systemd
+
+
+def _is_safe_to_kill(pid: int) -> bool:
+    """Return True only if it is safe to SIGKILL this PID."""
+    if pid <= 1:
+        return False             # PID 0 or 1 — never kill
+    if pid == os.getpid():
+        return False             # never kill self
+    if pid == os.getppid():
+        return False             # never kill parent
+    if pid in _PROTECTED_PIDS:
+        return False
+    try:
+        if os.getpgrp() == pid:
+            return False         # never kill our process group leader
+    except OSError:
+        pass
+    # Walk ancestors: refuse if pid is any of our ancestors
+    try:
+        cur = os.getpid()
+        seen = set()
+        for _ in range(32):
+            if cur in seen or cur <= 1:
+                break
+            seen.add(cur)
+            try:
+                with open(f"/proc/{cur}/stat") as f:
+                    ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                break
+            if pid == ppid:
+                return False
+            cur = ppid
+    except OSError:
+        pass
+    return True
+
+
+def _try_kill_pid(pid: int, ip: str) -> None:
+    """
+    Attempt to SIGKILL `pid`, with safety checks and full logging.
+    Never raises — failures are logged and swallowed.
+    """
+    if not _is_safe_to_kill(pid):
+        log(f"拒绝终止 pid={pid}（受保护：init/self/parent）ip={ip}")
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+        log(f"已 SIGKILL 违规进程 pid={pid} (ip={ip})")
+    except ProcessLookupError:
+        log(f"进程 pid={pid} 已不存在（ip={ip}）")
+    except PermissionError:
+        log(f"无权限终止 pid={pid}（ip={ip}）")
+    except Exception as e:
+        log(f"终止 pid={pid} 失败: {e}")
 
 def log(msg: str) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{ts}] {msg}"
-    print(line, flush=True)
+    try:
+        print(line, flush=True)
+    except (BrokenPipeError, OSError):
+        pass
     try:
         BAN_LOG.parent.mkdir(parents=True, exist_ok=True)
         with BAN_LOG.open("a") as f:
             f.write(line + "\n")
     except OSError:
         pass
-
 
 def run(argv, timeout=15):
     try:
@@ -88,6 +198,55 @@ def is_whitelisted(ip: str, policy: dict) -> bool:
             continue
     return False
 
+
+# ==================== "Do not ban" policy ====================
+# Ranges we should NEVER auto-ban:
+#   - Loopback (banning self = broken responder)
+#   - RFC 1918 private (banning internal services)
+#   - Link-local (banning garbage)
+#   - CGN (carrier-grade NAT, user is behind it)
+#   - Multicast / reserved
+#
+# Deliberately EXCLUDED from this list:
+#   - TEST-NET-1/2/3 (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24)
+#     These are documentation addresses; safe test targets. A real attacker
+#     won't have services there, but a test harness might. Ban is safe.
+_DO_NOT_BAN_CIDRS = (
+    # IPv4 loopback
+    "127.0.0.0/8",
+    # IPv4 RFC 1918 private
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    # IPv4 link-local (APIPA)
+    "169.254.0.0/16",
+    # IPv4 CGN (carrier-grade NAT — mobile / ISP)
+    "100.64.0.0/10",
+    # IPv4 multicast and reserved
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "0.0.0.0/8",
+    # IPv6 equivalents
+    "::1/128",
+    "fe80::/10",
+    "fc00::/7",
+    "ff00::/8",
+)
+
+
+def is_do_not_ban_ip(addr) -> bool:
+    """
+    Return True if this address belongs to a range we should NEVER ban.
+
+    Accepts an ipaddress.ip_address object.
+    """
+    for cidr in _DO_NOT_BAN_CIDRS:
+        try:
+            if addr in ipaddress.ip_network(cidr, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
 
 # ==================== 状态文件 ====================
 def _load_state() -> dict:
@@ -384,39 +543,73 @@ def dispatch_ban(ip: str, seconds: int, policy: dict) -> bool:
 
 
 # ==================== 告警解析 ====================
-def extract_targets_from_alert(obj: dict) -> list:
+def extract_ips_from_alert(obj: dict) -> list:
     """
-    从告警中提取应封禁的目标。返回 [(ip, pid), ...]。
-    pid 用于可选地杀死违规进程。
+    Return list of IPs that should be banned for this alert.
+
+    Design:
+      - Gateway mode (forward_suspicious_port): ban the DESTINATION (C2).
+      - Local audit mode (shell_outbound, suspicious_port): ban the REMOTE IP.
+
+    Security:
+      - Only IPs validated via ipaddress.ip_address before return.
+      - Loopback / private / link-local / CGN / multicast / reserved ranges
+        are excluded (banning them would be harmful or useless).
+      - TEST-NET ranges are bannable — they're safe test targets.
+      - Malformed data returns [] (skip).
+
+    Returns [] silently when the alert isn't actionable. Callers should
+    distinguish "not actionable" from "banned" via logs elsewhere.
     """
     atype = obj.get("type", "")
     if obj.get("severity") != "CRITICAL":
         return []
+
+    data = obj.get("data", obj)
+
+    # Gateway mode: ban the destination
+    if atype == "forward_suspicious_port":
+        dst_ip = data.get("remote_ip", "")
+        if not dst_ip or dst_ip == "?":
+            return []
+        try:
+            addr = ipaddress.ip_address(dst_ip)
+        except ValueError:
+            return []
+        if is_do_not_ban_ip(addr):
+            return []
+        return [dst_ip]
+
+    # Standalone mode
     if atype not in ("shell_outbound", "suspicious_port"):
         return []
-    data = obj.get("data", obj)
     rip = data.get("remote_ip", "")
-    pid = int(data.get("pid", 0) or 0)
     if not rip or rip == "?":
         return []
     try:
         addr = ipaddress.ip_address(rip)
-        if not addr.is_global:
-            return []
     except ValueError:
         return []
-    return [(rip, pid)]
+    if is_do_not_ban_ip(addr):
+        return []
+    return [rip]
 
-def read_new_alerts(offset: int):
-    if not ALERT_LOG.exists():
+def read_new_alerts(offset):
+    try:
+        if not ALERT_LOG.exists():
+            return [], offset
+        size = ALERT_LOG.stat().st_size
+    except OSError:
         return [], offset
-    size = ALERT_LOG.stat().st_size
     if size < offset:
         offset = 0
-    with ALERT_LOG.open("r", errors="replace") as f:
-        f.seek(offset)
-        lines = f.readlines()
-        new_offset = f.tell()
+    try:
+        with ALERT_LOG.open("r", errors="replace") as f:
+            f.seek(offset)
+            lines = f.readlines()
+            new_offset = f.tell()
+    except OSError:
+        return [], offset
     if lines and not lines[-1].endswith("\n"):
         new_offset -= len(lines[-1])
         lines = lines[:-1]
@@ -433,9 +626,15 @@ def read_new_alerts(offset: int):
             continue
     return out, new_offset
 
-
 # ==================== 封禁 / 延长 ====================
-def handle_ban(ip: str, seconds: int, policy: dict, reason: str) -> None:
+def handle_ban(ip: str, seconds: int, policy: dict,
+               reason: str, extra: dict = None) -> None:
+    """
+    Ban `ip` for `seconds`, save state, and log with optional context.
+
+    `extra` is a dict of additional context fields (e.g. mode, src_ip) that
+    will be appended to the log line. Default None.
+    """
     state = _load_state()
     was_banned = _is_banned_now(state.get(ip))
     ok = dispatch_ban(ip, seconds, policy)
@@ -444,17 +643,24 @@ def handle_ban(ip: str, seconds: int, policy: dict, reason: str) -> None:
         return
 
     now = now_iso()
+    extra_str = ""
+    if extra:
+        parts = [f"{k}={v}" for k, v in extra.items() if v]
+        if parts:
+            extra_str = " (" + ", ".join(parts) + ")"
+
     if was_banned:
         entry = state.get(ip, {})
         entry["extension_count"] = int(entry.get("extension_count", 0)) + 1
         entry["last_extended_at"] = now
-        entry["banned_at"] = now  # reset clock for expiry calculation
+        entry["banned_at"] = now
         entry["seconds"] = seconds
         entry["backend"] = policy["backend"]
         entry["reason"] = reason
         state[ip] = entry
-        log(f"延长封禁 {ip} (+{seconds}s, 第 {entry['extension_count']} 次延长, "
-            f"backend={policy['backend']}) 原因={reason}")
+        log(f"延长封禁 {ip} (+{seconds}s, "
+            f"第 {entry['extension_count']} 次延长, "
+            f"backend={policy['backend']}) 原因={reason}{extra_str}")
     else:
         state[ip] = {
             "banned_at": now,
@@ -463,59 +669,99 @@ def handle_ban(ip: str, seconds: int, policy: dict, reason: str) -> None:
             "reason": reason,
             "extension_count": 0,
         }
-        log(f"封禁 {ip} ({seconds}s, backend={policy['backend']}) 原因={reason}")
+        log(f"封禁 {ip} ({seconds}s, backend={policy['backend']}) "
+            f"原因={reason}{extra_str}")
     _save_state(state)
-
 
 # ==================== 主循环 ====================
 def main():
     ap = argparse.ArgumentParser(description="Net Guard Responder")
-    ap.add_argument("--interval", type=float, default=2.0)
+    ap.add_argument("--interval", type=float, default=2.0,
+                    help="Fallback poll interval (s) when no inotify event")
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()
 
     policy = load_policy()
     offset = ALERT_LOG.stat().st_size if ALERT_LOG.exists() else 0
-    log(f"Responder 启动: enabled={policy['enabled']} backend={policy['backend']} "
-        f"kill={policy['kill_pid_on_critical']} ban={policy['ban_seconds']}s")
+
+    # Try to set up inotify. If it fails (e.g. unusual filesystem),
+    # fall back to pure polling with the given interval.
+    try:
+        inotify_fd = setup_inotify(ALERT_LOG)
+        use_inotify = True
+    except Exception as e:
+        log(f"inotify unavailable ({e}); falling back to polling "
+            f"every {args.interval}s")
+        inotify_fd = None
+        use_inotify = False
+
+    log(f"Responder 启动: enabled={policy['enabled']} "
+        f"backend={policy['backend']} kill={policy['kill_pid_on_critical']} ban={policy['ban_seconds']}s "
+        f"mode={'inotify' if use_inotify else 'poll'}")
 
     iterations = 0
     while True:
-        policy = load_policy()
-        iterations += 1
-        if iterations % 30 == 0:
-            cleanup_expired()
+        try:
+            policy = load_policy()
+            iterations += 1
+            if iterations % 300 == 0:
+                cleanup_expired()
 
-        if not policy.get("enabled"):
-            if args.once:
-                break
-            time.sleep(args.interval)
-            continue
+            if not policy.get("enabled"):
+                if args.once:
+                    break
+                if use_inotify:
+                    wait_for_audit_change(inotify_fd, args.interval)
+                else:
+                    time.sleep(args.interval)
+                continue
 
-        alerts, offset = read_new_alerts(offset)
-        for obj in alerts:
-            for ip, pid in extract_targets_from_alert(obj):
-                if is_whitelisted(ip, policy):
-                    log(f"跳过白名单 IP: {ip}")
-                    continue
-                secs = int(policy.get("ban_seconds", 3600))
-                handle_ban(ip, secs, policy, obj.get("type", "?"))
+            alerts, offset = read_new_alerts(offset)
+            for obj in alerts:
+                # --- extract PID once per alert ---
+                data = obj.get("data", obj)
+                try:
+                    alert_pid = int(data.get("pid", 0) or 0)
+                except (TypeError, ValueError):
+                    alert_pid = 0
 
-                # 可选：杀死违规进程
-                if policy.get("kill_pid_on_critical", False) and pid > 0:
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                        log(f"已 SIGKILL 违规进程 pid={pid} (ip={ip})")
-                    except ProcessLookupError:
-                        log(f"进程 pid={pid} 已不存在 (ip={ip}) ")
-                    except PermissionError:
-                        log(f"无权限终止 pid={pid} (ip={ip}) ")
-                    except Exception as e:
-                        log(f"终止 pid={pid} 失败: {e}")
+                # --- extract IPs (may be empty if nothing to ban) ---
+                ips = extract_ips_from_alert(obj)
+
+                for ip in ips:
+                    if is_whitelisted(ip, policy):
+                        log(f"跳过白名单 IP: {ip}")
+                        continue
+
+                    secs = int(policy.get("ban_seconds", 3600))
+                    extra = {}
+                    if obj.get("mode") == "gateway":
+                        extra["mode"] = "gateway"
+                        extra["src_ip"] = data.get("src_ip", "")
+                    handle_ban(ip, secs, policy,
+                               obj.get("type", "?"), extra=extra)
+
+                    # --- kill the offending process (optional) ---
+                    if (policy.get("kill_pid_on_critical", False)
+                            and alert_pid > 0):
+                        _try_kill_pid(alert_pid, ip)
+
+        except Exception as e:
+            import traceback
+            log(f"[!] 主循环异常（已恢复）: {type(e).__name__}: {e}")
+            log(traceback.format_exc().splitlines()[-1])
+            time.sleep(1)
+
         if args.once:
             break
-        time.sleep(args.interval)
 
+        if use_inotify:
+            try:
+                wait_for_audit_change(inotify_fd, max(5.0, args.interval))
+            except Exception:
+                time.sleep(args.interval)
+        else:
+            time.sleep(args.interval)
 
 if __name__ == "__main__":
     main()

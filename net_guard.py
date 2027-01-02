@@ -15,6 +15,25 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+# --- inotify support (zero external deps, ctypes only) ---
+import ctypes
+import ctypes.util
+import select
+
+# ====================== inotify support ======================
+# Values from <sys/inotify.h>
+IN_MODIFY      = 0x00000002   # file content modified
+IN_CLOSE_WRITE = 0x00000008   # file closed after write
+IN_MOVED_TO    = 0x00000080   # a file was moved into the watched directory
+IN_CREATE      = 0x00000100   # a file was created in the watched directory
+IN_NONBLOCK    = 0x00000800
+IN_CLOEXEC     = 0x00080000
+
+_libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+_libc.inotify_init1.argtypes = [ctypes.c_int]
+_libc.inotify_init1.restype  = ctypes.c_int
+_libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+_libc.inotify_add_watch.restype  = ctypes.c_int
 
 # ====================== 可调参数 ======================
 WEB_USERS = {"www-data", "nginx", "apache", "httpd", "php-fpm", "lighttpd", "caddy"}
@@ -32,6 +51,69 @@ BASE_DIR = Path("/etc/net-guard")
 LOG_DIR = Path("/var/log/net-guard")
 AUDIT_LOG = Path("/var/log/audit/audit.log")
 
+# ====================== inotify support ======================
+def setup_inotify_for_audit() -> Optional[Tuple[int, int]]:
+    """
+    Watch the audit.log FILE for IN_MODIFY (content appends).
+    Returns (inotify_fd, watch_descriptor) or None on failure.
+    """
+    try:
+        fd = _libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+        if fd < 0:
+            return None
+        if not AUDIT_LOG.exists():
+            os.close(fd)
+            return None
+        # Watch the FILE, not the directory — IN_MODIFY only fires for the
+        # watched object itself. Watching the directory would only catch
+        # IN_CREATE (file creation), not content appends.
+        wd = _libc.inotify_add_watch(
+            fd, str(AUDIT_LOG).encode(), IN_MODIFY | IN_CLOSE_WRITE)
+        if wd < 0:
+            os.close(fd)
+            return None
+        return (fd, wd)
+    except Exception:
+        return None
+
+
+def refresh_file_watch(fd: int, old_wd: int) -> int:
+    """
+    After rotation, re-point the watch at the new audit.log inode.
+    Returns the new watch descriptor, or -1 on failure.
+    """
+    if old_wd >= 0:
+        try:
+            _libc.inotify_rm_watch(fd, old_wd)
+        except Exception:
+            pass
+    try:
+        if AUDIT_LOG.exists():
+            wd = _libc.inotify_add_watch(
+                fd, str(AUDIT_LOG).encode(), IN_MODIFY | IN_CLOSE_WRITE)
+            return wd if wd >= 0 else -1
+    except Exception:
+        pass
+    return -1
+
+def wait_for_audit_change(fd: int, timeout: float) -> bool:
+    """
+    Block until audit.log likely has new content, or until timeout expires.
+
+    Returns True if an event was received (caller should read), False on timeout.
+    """
+    try:
+        r, _, _ = select.select([fd], [], [], timeout)
+        if not r:
+            return False
+        # Drain pending inotify events so select() doesn't busy-loop
+        try:
+            os.read(fd, 4096)
+        except BlockingIOError:
+            pass
+        return True
+    except (OSError, ValueError):
+        return False
 
 # ====================== 安全辅助 ======================
 def safe_path(p: str, base: Path) -> Path:
@@ -77,22 +159,83 @@ EVENT_RE = re.compile(r"msg=audit\((\d+\.\d+):(\d+)\)")
 KV_RE = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*"|\S+)')
 
 
+_audit_inode: Optional[int] = None
+
+
+def _find_rotated_file(old_inode: int) -> Optional[Path]:
+    """Locate a file in the audit log directory with the given inode."""
+    try:
+        for p in AUDIT_LOG.parent.iterdir():
+            try:
+                if p.stat().st_ino == old_inode:
+                    return p
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return None
+
+
 def tail_audit(offset: int) -> Tuple[List[str], int]:
-    """Incrementally read audit.log; never consume a half-written line."""
+    """
+    Incrementally read audit.log; never consume a half-written line.
+
+    Rotation handling:
+      - If the inode changes (rename/recreate), drain the tail of the old file
+        (from `offset` to EOF) before switching to the new file at offset 0.
+      - If the file shrunk but the inode is the same, reset to 0.
+    """
+    global _audit_inode
+
     if not AUDIT_LOG.exists():
         return [], offset
-    size = AUDIT_LOG.stat().st_size
-    if size < offset:
-        offset = 0
-    with AUDIT_LOG.open("r", errors="replace") as f:
-        f.seek(offset)
-        lines = f.readlines()
-        new_offset = f.tell()
-    if lines and not lines[-1].endswith("\n"):
-        new_offset -= len(lines[-1])
-        lines = lines[:-1]
-    return lines, new_offset
 
+    try:
+        st = AUDIT_LOG.stat()
+    except OSError:
+        return [], offset
+
+    all_lines: List[str] = []
+    new_offset = offset
+
+    # --- rotation: inode changed since last read ---
+    if _audit_inode is not None and st.st_ino != _audit_inode:
+        # Try to salvage unread bytes from the rotated file (usually audit.log.1)
+        rotated = _find_rotated_file(_audit_inode)
+        if rotated is not None:
+            try:
+                with rotated.open("r", errors="replace") as f:
+                    f.seek(offset)
+                    all_lines.extend(f.readlines())
+            except OSError:
+                pass
+        # Switch to the new audit.log from the beginning
+        offset = 0
+        new_offset = 0
+
+    _audit_inode = st.st_ino
+
+    # --- defensive: same inode, but file truncated ---
+    if st.st_size < offset:
+        offset = 0
+        new_offset = 0
+
+    # --- read new content from current audit.log ---
+    try:
+        with AUDIT_LOG.open("r", errors="replace") as f:
+            f.seek(offset)
+            more = f.readlines()
+            new_offset = f.tell()
+            all_lines.extend(more)
+    except OSError:
+        return all_lines, new_offset
+
+    # Don't consume a half-written line (no trailing newline)
+    if all_lines and not all_lines[-1].endswith("\n"):
+        new_offset -= len(all_lines[-1])
+        all_lines = all_lines[:-1]
+
+    return all_lines, new_offset
 
 def group_events(lines: List[str]) -> Dict[str, Dict]:
     """Group audit log lines by event ID; keep only events with our key."""
@@ -192,12 +335,17 @@ def learn_mode(duration: int):
     offset = 0
     end = time.time() + duration
 
-    # 启动前先确认 audit log 存在，避免循环内异常导致提前退出
     if not AUDIT_LOG.exists():
-        print(f"[!] 审计日志不存在: {AUDIT_LOG}", file=sys.stderr, flush=True)
+        print(f"[!] audit log missing: {AUDIT_LOG}",
+              file=sys.stderr, flush=True)
         return
 
-    print(f"[*] 学习模式启动，持续 {duration} 秒。仅记录普通外连，过滤 shell/高危端口。", flush=True)
+    inotify_fd = setup_inotify_for_audit()
+    use_inotify = inotify_fd is not None
+    mode_desc = "inotify" if use_inotify else "poll"
+    print(f"[*] 学习模式启动，持续 {duration} 秒。（事件通知: {mode_desc}）",
+          flush=True)
+
     while time.time() < end:
         try:
             lines, offset = tail_audit(offset)
@@ -210,30 +358,38 @@ def learn_mode(duration: int):
                 port = conn["remote_port"]
                 if comm in SHELL_COMMS or port in SUSPICIOUS_DEST_PORTS:
                     continue
-                if conn["remote_ip"] in ("127.0.0.1", "::1") or conn["remote_ip"].startswith("127."):
+                if conn["remote_ip"] in ("127.0.0.1", "::1") \
+                        or conn["remote_ip"].startswith("127."):
                     continue
                 key = f'{conn["exe"]}|{conn["comm"]}|{port}'
                 if key not in learned:
                     learned[key] = {
-                        "exe": conn["exe"], "comm": conn["comm"],
-                        "remote_port": port, "count": 0,
+                        "exe": conn["exe"],
+                        "comm": conn["comm"],
+                        "remote_port": port,
+                        "count": 0,
                         "first_seen": datetime.now().isoformat(),
                     }
                 learned[key]["count"] += 1
         except Exception as e:
-            print(f"[!] learn loop error: {e}", file=sys.stderr, flush=True)
+            print(f"[!] learn loop error: {e}",
+                  file=sys.stderr, flush=True)
+
         remaining = end - time.time()
         if remaining <= 0:
             break
-        time.sleep(min(2, max(0.1, remaining)))
-    print("[*] 学习模式时间到，退出。", flush=True)
+        if use_inotify:
+            wait_for_audit_change(inotify_fd, min(2.0, remaining))
+        else:
+            time.sleep(min(2.0, remaining))
+
     baseline_file = BASE_DIR / "learned_baseline.json"
     BASE_DIR.mkdir(parents=True, exist_ok=True)
     existing = json.loads(baseline_file.read_text()) if baseline_file.exists() else {}
     existing.update(learned)
     baseline_file.write_text(json.dumps(existing, indent=2, ensure_ascii=False))
-    print(f"[+] 学习完成，候选条目 {len(learned)} 条，已写入 {baseline_file}", flush=True)
-
+    print(f"[+] 学习完成，候选条目 {len(learned)} 条，已写入 {baseline_file}",
+          flush=True)
 
 def load_baseline() -> Dict[str, Dict]:
     f = BASE_DIR / "baseline.json"
@@ -314,12 +470,37 @@ def emit(severity: str, alert_type: str, data: dict, log_file: Path):
 # ====================== 监控主循环 ======================
 def monitor(baseline_file: Path, log_file: Path, interval: float = 2.0):
     baseline = load_baseline()
-    print(f"[*] 监控启动，基线条目 {len(baseline)} 条。", file=sys.stderr, flush=True)
+    print(f"[*] 监控启动，基线条目 {len(baseline)} 条。",
+          file=sys.stderr, flush=True)
+
     offset = 0
     seen_exec: Dict[str, float] = {}
+
+    setup = setup_inotify_for_audit()
+    if setup is not None:
+        inotify_fd, file_wd = setup
+        use_inotify = True
+    else:
+        inotify_fd = None
+        file_wd = -1
+        use_inotify = False
+
+    mode_desc = ("inotify (file watch, low-latency)"
+                 if use_inotify else f"poll ({interval}s)")
+    print(f"[*] 事件通知模式: {mode_desc}", file=sys.stderr, flush=True)
+
+    # Track inode to detect rotation
+    last_inode = None
+    try:
+        if AUDIT_LOG.exists():
+            last_inode = AUDIT_LOG.stat().st_ino
+    except OSError:
+        pass
+
     while True:
         lines, offset = tail_audit(offset)
         events = group_events(lines)
+
         for ev in events.values():
             conn = extract_connect(ev)
             if conn:
@@ -337,8 +518,22 @@ def monitor(baseline_file: Path, log_file: Path, interval: float = 2.0):
                     if result:
                         severity, atype, data = result
                         emit(severity, atype, data, log_file)
-        time.sleep(interval)
 
+        # --- Refresh file watch if rotation happened ---
+        if use_inotify:
+            try:
+                cur_inode = AUDIT_LOG.stat().st_ino if AUDIT_LOG.exists() else None
+            except OSError:
+                cur_inode = None
+            if cur_inode != last_inode:
+                file_wd = refresh_file_watch(inotify_fd, file_wd)
+                last_inode = cur_inode
+
+        # --- Wait for next event or timeout ---
+        if use_inotify:
+            wait_for_audit_change(inotify_fd, interval)
+        else:
+            time.sleep(interval)
 
 # ====================== 自检 ======================
 def self_check() -> bool:

@@ -1,0 +1,10 @@
+/var/log/net-guard/alerts.log
+/var/log/net-guard/bans.log {
+    daily
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
