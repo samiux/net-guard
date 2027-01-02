@@ -53,20 +53,32 @@ _libc.inotify_add_watch.restype = ctypes.c_int
 
 
 def setup_inotify(path: Path):
-    """Create inotify fd watching the directory of the alert log."""
     fd = _libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
     if fd < 0:
         err = ctypes.get_errno()
         raise OSError(err, f"inotify_init1 failed: {os.strerror(err)}")
-    # Watch the DIRECTORY, not the file — survives log rotation / rename
-    watch_dir = str(path.parent).encode()
-    wd = _libc.inotify_add_watch(fd, watch_dir, IN_MODIFY | IN_CLOSE_WRITE)
-    if wd < 0:
+
+    # 1. Watch the file itself for writes
+    wd_file = _libc.inotify_add_watch(
+        fd, str(path).encode(),
+        IN_MODIFY | IN_CLOSE_WRITE,
+    )
+    if wd_file < 0:
         err = ctypes.get_errno()
         os.close(fd)
-        raise OSError(err, f"inotify_add_watch failed: {os.strerror(err)}")
-    return fd
+        raise OSError(err, f"inotify_add_watch(file) failed: {os.strerror(err)}")
 
+    # 2. Watch the directory for rotation (new file appears)
+    IN_CREATE = 0x00000100
+    IN_MOVED_TO = 0x00000080
+    wd_dir = _libc.inotify_add_watch(
+        fd, str(path.parent).encode(),
+        IN_CREATE | IN_MOVED_TO,
+    )
+    if wd_dir < 0:
+        # Directory watch is optional — the file watch is the important one
+        pass
+    return fd
 
 def wait_for_change(fd: int, timeout: float) -> bool:
     """Return True if the file changed, False if timeout."""
@@ -673,7 +685,7 @@ def main():
                                obj.get("type", "?"), extra=extra)
 
                     if (policy.get("kill_pid_on_critical", False)
-                            and alert_pid > 0):
+                            and alert_pid > 1):
                         _try_kill_pid(alert_pid, ip)
 
         except Exception as e:

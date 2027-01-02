@@ -1,0 +1,17 @@
+/* /etc/polkit-1/rules.d/50-net-guard.rules
+ * Allow the netguard service user to start/stop/restart only the
+ * three units the dashboard exposes. Nothing else.
+ */
+polkit.addRule(function (action, subject) {
+    if (subject.user != "netguard") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (action.id != "org.freedesktop.systemd1.manage-units") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var unit = action.lookup("unit");
+    if (unit == "net-guard.service" || unit == "auditd.service") {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

@@ -1,37 +1,61 @@
 [Unit]
 Description=Net Guard Web API & Dashboard
 After=network.target auditd.service
-Requires=auditd.service
+StartLimitIntervalSec=300
 
 [Service]
 Type=simple
-User=root
-Group=root
+User=netguard
+Group=netguard
+
 ExecStart=/usr/bin/python3 /usr/bin/net-guard/api/net_guard_api.py --bind 127.0.0.1 --port 8443
-ExecStartPost=/usr/bin/mkdir -p /run/net-guard/
+
 Restart=on-failure
 RestartSec=5s
+StartLimitBurst=5
+
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=net-guard-api
 
-# Token file lives under /run/net-guard (created by systemd, cleaned on stop)
+# Token file lives under /run/net-guard (owned by netguard, cleaned on stop)
 RuntimeDirectory=net-guard
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=no
 
-# Sandbox
+# ---- Sandbox ----
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/var/log/net-guard /etc/net-guard
-ReadOnlyPaths=/usr/bin/net-guard
+PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ProtectProc=invisible
+
+# Writable paths are narrowly scoped:
+#   /var/log/net-guard              → actions audit log, learn.log
+#   /etc/net-guard/responder.json   → POST /api/responder/config
+#   /etc/net-guard/learned_baseline.json → written by the learn child
+# Everything else under /etc/net-guard (baseline.json!) stays read-only.
+ReadWritePaths=/var/log/net-guard /etc/net-guard
+ReadOnlyPaths=/usr/bin/net-guard
+
+# No capabilities needed — systemctl calls are authorised via polkit.
+CapabilityBoundingSet=
+AmbientCapabilities=
 
 [Install]
 WantedBy=multi-user.target

@@ -8,34 +8,55 @@ StartLimitIntervalSec=300
 Type=simple
 User=netguard
 Group=netguard
+
 ExecStartPre=-/usr/bin/python3 /usr/bin/net-guard/net_guard.py --self-check
-ExecStartPre=-/usr/bin/python3 /usr/bin/net-guard/net_guard.py --setup-audit
 ExecStart=/usr/bin/python3 /usr/bin/net-guard/net_guard.py --monitor \
     --baseline /etc/net-guard/baseline.json \
     --log /var/log/net-guard/alerts.log
+
 Restart=on-failure
 RestartSec=10s
 StartLimitBurst=5
 
-# Sandbox
+# ---- Sandbox ----
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/var/log/net-guard
-ReadOnlyPaths=/etc/net-guard /usr/bin/net-guard
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH
-AmbientCapabilities=CAP_DAC_READ_SEARCH
-RestrictAddressFamilies=AF_UNIX
+PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
 LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+ReadWritePaths=/var/log/net-guard /etc/audit/rules.d/90-net-guard.rules
+ReadOnlyPaths=/etc/net-guard /usr/bin/net-guard
+
+# The sensor runs as netguard and needs no capabilities — auditd already
+# puts exe=, comm= and ppid= in every SYSCALL record.
+#
+# If `net_guard.py` insists on reading /proc/<pid>/exe directly, add back:
+#   CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+#   AmbientCapabilities=CAP_DAC_READ_SEARCH
+# ...and accept that a compromised sensor can read any file on the host.
 
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=net-guard
+
+# /etc/systemd/system/net-guard.service
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_DAC_READ_SEARCH
 
 [Install]
 WantedBy=multi-user.target

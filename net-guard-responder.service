@@ -1,28 +1,55 @@
 [Unit]
 Description=Net Guard Responder — auto-ban on CRITICAL alerts
 After=net-guard.service
-Requires=net-guard.service
+Wants=net-guard.service
+StartLimitIntervalSec=300
 
 [Service]
 Type=simple
-User=root
-Group=root
+User=netguard
+Group=netguard
+
 ExecStart=/usr/bin/python3 /usr/bin/net-guard/net_guard_responder.py --interval 2
 
 Restart=on-failure
 RestartSec=5s
+StartLimitBurst=5
 
-# 沙箱：只读根文件系统，只允许写两个目录
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=net-guard-responder
+
+# ---- Sandbox ----
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/var/log/net-guard /var/lib/net-guard
-ReadOnlyPaths=/etc/net-guard /usr/bin/net-guard
+PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+ReadWritePaths=/var/log/net-guard /var/lib/net-guard /etc/net-guard
+ReadOnlyPaths=/usr/bin/net-guard
+
+# Only two capabilities are needed:
+#   CAP_NET_ADMIN → nft / iptables / ipset / conntrack -D / firewall-cmd
+#   CAP_KILL      → SIGKILL of the offending PID (kill_pid_on_critical)
+# Note: with backend=firewalld, firewall-cmd talks to firewalld over D-Bus;
+#       the polkit policy on that host may also require a rule for netguard.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_KILL
+AmbientCapabilities=CAP_NET_ADMIN CAP_KILL
 
 [Install]
 WantedBy=multi-user.target

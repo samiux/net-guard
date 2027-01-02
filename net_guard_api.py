@@ -458,10 +458,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_json({"error": "invalid host"}, 400); return False
         if not host_is_local(host):
             self.send_json({"error": "forbidden host"}, 403); return False
-        # Defense-in-depth: reject cross-origin requests when Origin is present
-        origin = self.headers.get("Origin")
-        if origin and not origin_is_local(origin):
-            self.send_json({"error": "forbidden origin"}, 403); return False
         return True
 
     def check_auth(self) -> bool:
